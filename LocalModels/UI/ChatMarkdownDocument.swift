@@ -1,5 +1,16 @@
 import Foundation
 
+struct ChatInlineMath: Hashable, Sendable {
+    let latex: String
+    let source: String
+    let ordinal: Int
+}
+
+enum ChatInlineMathAttribute: AttributedStringKey {
+    typealias Value = ChatInlineMath
+    static let name = "kontur.inline-math"
+}
+
 struct ChatMarkdownBlock: Identifiable {
     enum Content {
         case paragraph(AttributedString)
@@ -31,6 +42,15 @@ struct ChatMarkdownBlock: Identifiable {
 
     let id: Int
     let content: Content
+    let mathLaTeX: String?
+    let unclosedMathLaTeX: String?
+
+    init(id: Int, content: Content, mathLaTeX: String? = nil, unclosedMathLaTeX: String? = nil) {
+        self.id = id
+        self.content = content
+        self.mathLaTeX = mathLaTeX
+        self.unclosedMathLaTeX = unclosedMathLaTeX
+    }
 }
 
 final class ChatMarkdownCache {
@@ -82,7 +102,7 @@ private struct ChatMarkdownParser {
 
         init?(_ line: String) {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
-            if trimmed.hasPrefix("$$") {
+            if trimmed.hasPrefix("$$"), !trimmed.hasPrefix("$$$") {
                 closing = "$$"
             } else if trimmed.hasPrefix("\\[") {
                 closing = "\\]"
@@ -90,6 +110,15 @@ private struct ChatMarkdownParser {
                 return nil
             }
             body = trimmed.dropFirst(2)
+        }
+
+        func removingClose(from line: String) -> Substring? {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            guard trimmed.hasSuffix(closing) else { return nil }
+            let body = trimmed.dropLast(closing.count)
+            guard (closing != "$$" || body.last != "$"),
+                  body.reversed().prefix(while: { $0 == "\\" }).count.isMultiple(of: 2) else { return nil }
+            return body
         }
     }
 
@@ -152,10 +181,13 @@ private struct ChatMarkdownParser {
             }
 
             let content: ChatMarkdownBlock.Content
+            var mathLaTeX: String?
+            var unclosedMathLaTeX: String?
             if let fence = Fence(text) {
                 content = readCode(fence, from: lines, index: &index)
-            } else if let math = MathFence(text) {
-                content = readMath(math, from: lines, index: &index)
+            } else if let math = MathFence(text), let latex = readMath(math, from: lines, index: &index) {
+                content = .math(MarkdownMath.format(latex))
+                mathLaTeX = latex
             } else if let heading = Self.heading(text) {
                 content = .heading(level: heading.level, text: inline(heading.text))
                 index += 1
@@ -170,9 +202,13 @@ private struct ChatMarkdownParser {
             } else if let table = readTable(from: lines, index: &index) {
                 content = table
             } else {
+                let start = index
                 content = readParagraph(from: lines, index: &index)
+                if MathFence(text) != nil, Self.firstInlineMath(in: text) == nil {
+                    unclosedMathLaTeX = lines[start..<index].map(\.text).joined(separator: "\n")
+                }
             }
-            blocks.append(ChatMarkdownBlock(id: line.id, content: content))
+            blocks.append(ChatMarkdownBlock(id: line.id, content: content, mathLaTeX: mathLaTeX, unclosedMathLaTeX: unclosedMathLaTeX))
         }
         return blocks
     }
@@ -196,10 +232,14 @@ private struct ChatMarkdownParser {
         for range in unsupportedLinks {
             formatted[range][AttributeScopes.FoundationAttributes.LinkAttribute.self] = nil
         }
-        for expression in math.replacements {
+        for (ordinal, expression) in math.replacements.enumerated() {
             guard let range = formatted.range(of: expression.placeholder) else { continue }
-            var formula = AttributedString(expression.formula)
-            formula[AttributeScopes.FoundationAttributes.InlinePresentationIntentAttribute.self] = .emphasized
+            let fallback = MarkdownMath.format(expression.latex)
+            let attributes = formatted[range].runs.first?.attributes ?? AttributeContainer()
+            var formula = AttributedString(fallback.isEmpty ? expression.latex : fallback, attributes: attributes)
+            let emphasis = AttributeScopes.FoundationAttributes.InlinePresentationIntentAttribute.self
+            formula[emphasis] = (formula[emphasis] ?? []).union(.emphasized)
+            formula[ChatInlineMathAttribute.self] = ChatInlineMath(latex: expression.latex, source: expression.source, ordinal: ordinal)
             formatted.replaceSubrange(range, with: formula)
         }
         inlineText[text] = formatted
@@ -219,21 +259,27 @@ private struct ChatMarkdownParser {
         return .code(language: language, source: source, isClosed: isClosed)
     }
 
-    private func readMath(_ fence: MathFence, from lines: [Line], index: inout Int) -> ChatMarkdownBlock.Content {
-        var source = [String(fence.body)]
-        index += 1
-        while let last = source.last {
-            let trimmed = last.trimmingCharacters(in: .whitespaces)
-            if trimmed.hasSuffix(fence.closing) {
-                source[source.count - 1] = String(trimmed.dropLast(fence.closing.count))
-                break
+    private func readMath(_ fence: MathFence, from lines: [Line], index: inout Int) -> String? {
+        if let opening = Self.firstInlineMath(in: lines[index].text), opening.hasTrailingText { return nil }
+
+        var source: [String] = []
+        var size = 0
+        for cursor in index..<lines.count {
+            let line = cursor == index ? String(fence.body) : lines[cursor].text
+            if cursor > index, Fence(line) != nil { return nil }
+            if cursor > index, MathFence(line) != nil, line.trimmingCharacters(in: .whitespaces) != fence.closing { return nil }
+            size += line.utf8.count + 1
+            guard size <= 16_384 else { return nil }
+            if let body = fence.removingClose(from: line) {
+                source.append(String(body))
+                let latex = source.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !latex.isEmpty else { return nil }
+                index = cursor + 1
+                return latex
             }
-            guard index < lines.count else { break }
-            source.append(lines[index].text)
-            index += 1
+            source.append(line)
         }
-        let latex = source.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-        return .math(MarkdownMath.format(latex))
+        return nil
     }
 
     private func readQuote(from lines: [Line], index: inout Int) -> [Line] {
@@ -351,7 +397,8 @@ private struct ChatMarkdownParser {
 
     private struct InlineMathReplacement {
         let placeholder: String
-        let formula: String
+        let latex: String
+        let source: String
     }
 
     private static func replaceInlineMath(in text: String) -> (source: String, replacements: [InlineMathReplacement]) {
@@ -361,6 +408,8 @@ private struct ChatMarkdownParser {
         var source = ""
         var replacements: [InlineMathReplacement] = []
         var inlineCodeLength: Int?
+        var adjacentMathStart: Int?
+        var marker: UUID?
         while index < characters.count {
             if characters[index] == "`" {
                 let start = index
@@ -371,15 +420,28 @@ private struct ChatMarkdownParser {
                 source.append(contentsOf: characters[start..<index])
                 continue
             }
-            if inlineCodeLength == nil, let match = inlineMathRange(in: characters, at: index) {
-                let placeholder = "\u{E000}\(replacements.count)\u{E001}"
-                let latex = String(characters[match.body])
+            if inlineCodeLength == nil, let match = inlineMathRange(in: characters, at: index, followsMath: adjacentMathStart == index) {
+                let nonce = marker ?? UUID()
+                marker = nonce
+                let placeholder = "\u{E000}\(nonce.uuidString)\(replacements.count)\u{E001}"
                 source.append(placeholder)
-                replacements.append(.init(placeholder: placeholder, formula: MarkdownMath.format(latex)))
+                replacements.append(.init(
+                    placeholder: placeholder,
+                    latex: String(characters[match.body]),
+                    source: String(characters[index..<match.end])
+                ))
                 index = match.end
+                adjacentMathStart = index
+                continue
+            }
+            if inlineCodeLength == nil, let end = linkDestinationEnd(in: characters, at: index) {
+                source.append(contentsOf: characters[index..<end])
+                index = end
                 continue
             }
             if inlineCodeLength == nil, characters[index] == "\\", index + 1 < characters.count {
+                // Preserve unfinished math markers while the rest of the response is still streaming.
+                if "([)]".contains(characters[index + 1]) { source.append("\\") }
                 source.append(contentsOf: characters[index...index + 1])
                 index += 2
             } else {
@@ -390,31 +452,72 @@ private struct ChatMarkdownParser {
         return (source, replacements)
     }
 
-    private static func inlineMathRange(in characters: [Character], at index: Int) -> (body: Range<Int>, end: Int)? {
+    private static func firstInlineMath(in line: String) -> (body: Range<Int>, hasTrailingText: Bool)? {
+        let characters = Array(line.trimmingCharacters(in: .whitespaces))
+        guard let match = inlineMathRange(in: characters, at: 0) else { return nil }
+        return (match.body, match.end < characters.count)
+    }
+
+    private static func inlineMathRange(
+        in characters: [Character], at index: Int, followsMath: Bool = false, checksAdjacency: Bool = true
+    ) -> (body: Range<Int>, end: Int)? {
         let next = index + 1
         guard next < characters.count else { return nil }
         let closing: [Character]
         if characters[index] == "\\", characters[next] == "(" || characters[next] == "[" {
             closing = ["\\", characters[next] == "(" ? ")" : "]"]
-        } else if characters[index] == "$", !characters[next].isWhitespace {
+        } else if characters[index] == "$", !characters[next].isWhitespace,
+                  followsMath || index == 0 || characters[index - 1] != "$" {
             closing = characters[next] == "$" ? ["$", "$"] : ["$"]
+            if closing.count == 2, next + 1 < characters.count, characters[next + 1] == "$" { return nil }
         } else {
             return nil
         }
 
         let start = index + closing.count
         var cursor = start
-        while cursor + closing.count <= characters.count, !characters[cursor].isNewline {
+        while cursor + closing.count <= characters.count, cursor - start <= 4_096,
+              !characters[cursor].isNewline, characters[cursor] != "`" {
             let end = cursor + closing.count
             if characters[cursor..<end].elementsEqual(closing) {
-                guard cursor > start else { return nil }
-                if closing == ["$"], characters[cursor - 1].isWhitespace
-                    || (end < characters.count && (characters[end].isNumber || characters[end] == "$")) {
-                    return nil
+                guard cursor > start, !characters[start..<cursor].allSatisfy(\.isWhitespace) else { return nil }
+                if closing == ["$"] {
+                    guard !characters[cursor - 1].isWhitespace else { return nil }
+                    if end < characters.count {
+                        let next = characters[end]
+                        if next.isNumber || (characters[start].isNumber && (next.isLetter || next == "\\")) { return nil }
+                        if next == "$" {
+                            // One pair of adjacent dollars may be the end of one formula and the start of another.
+                            guard end + 1 < characters.count, characters[end + 1] != "$",
+                                  !characters[end + 1].isWhitespace else { return nil }
+                            if checksAdjacency, inlineMathRange(in: characters, at: end, followsMath: true, checksAdjacency: false) == nil {
+                                return nil
+                            }
+                        }
+                    }
                 }
+                if closing == ["$", "$"], end < characters.count, characters[end] == "$" { return nil }
                 return (start..<cursor, end)
             }
             cursor += characters[cursor] == "\\" ? 2 : 1
+        }
+        return nil
+    }
+
+    private static func linkDestinationEnd(in characters: [Character], at index: Int) -> Int? {
+        guard characters[index] == "]", index + 1 < characters.count, characters[index + 1] == "(" else { return nil }
+        var depth = 1
+        var cursor = index + 2
+        while cursor < characters.count, cursor - index <= 4_096, !characters[cursor].isNewline {
+            switch characters[cursor] {
+            case "\\": cursor += 2; continue
+            case "(": depth += 1
+            case ")":
+                depth -= 1
+                if depth == 0 { return cursor + 1 }
+            default: break
+            }
+            cursor += 1
         }
         return nil
     }
@@ -442,8 +545,15 @@ private struct ChatMarkdownParser {
         var cell = ""
         var index = 0
         var inlineCodeLength: Int?
+        var adjacentMathStart: Int?
         while index < characters.count {
             let character = characters[index]
+            if inlineCodeLength == nil, let math = inlineMathRange(in: characters, at: index, followsMath: adjacentMathStart == index) {
+                cell.append(contentsOf: characters[index..<math.end])
+                index = math.end
+                adjacentMathStart = index
+                continue
+            }
             if character == "\\", index + 1 < characters.count, "\\|`".contains(characters[index + 1]) {
                 // Markdown tables allow a literal pipe inside a cell.
                 if characters[index + 1] != "|" { cell.append(character) }

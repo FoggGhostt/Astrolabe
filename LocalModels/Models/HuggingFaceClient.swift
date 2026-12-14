@@ -18,23 +18,6 @@ struct HubRepository: Decodable, Hashable, Identifiable, Sendable {
     var author: String { id.split(separator: "/").first.map(String.init) ?? id }
     var name: String { id.split(separator: "/").last.map(String.init) ?? id }
 
-    init(
-        id: String,
-        likes: Int = 0,
-        downloads: Int = 0,
-        revision: String? = nil,
-        gguf: HubGGUFMetadata? = nil,
-        pipeline: String? = nil
-    ) {
-        self.id = id
-        self.likes = likes
-        self.downloads = downloads
-        self.revision = revision
-        self.gguf = gguf
-        self.pipeline = pipeline
-        hasToolCallingTag = false
-    }
-
     private enum CodingKeys: String, CodingKey {
         case id, likes, downloads, gguf, tags
         case revision = "sha"
@@ -188,42 +171,6 @@ struct HubFile: Hashable, Identifiable, Sendable {
                                                  "lora", "loras", "adapter", "adapters", "tokenizer", "vocab"]
         return !path.dropLast().contains { auxiliaryFolders.contains($0) }
     }
-}
-
-struct RecommendedModel: Identifiable, Sendable {
-    let repository: HubRepository
-    let name: String
-    let detail: String
-    let file: HubFile
-
-    var id: String { file.installationID(in: repository) }
-
-    static let models: [Self] = [
-        .init(
-            repository: HubRepository(
-                id: "bartowski/SmolLM2-135M-Instruct-GGUF", revision: "09816acd5d99df7be770d85ea30822623dab342c"
-            ),
-            name: "SmolLM2 135M",
-            detail: "Небольшая модель для проверки локального чата.",
-            file: HubFile(name: "SmolLM2-135M-Instruct-Q4_K_M.gguf", size: 105_454_432)
-        ),
-        .init(
-            repository: HubRepository(
-                id: "Qwen/Qwen2.5-0.5B-Instruct-GGUF", revision: "9217f5db79a29953eb74d5343926648285ec7e67"
-            ),
-            name: "Qwen 2.5 0.5B",
-            detail: "Компактная многоязычная модель для коротких запросов.",
-            file: HubFile(name: "qwen2.5-0.5b-instruct-q4_k_m.gguf", size: 491_400_032)
-        ),
-        .init(
-            repository: HubRepository(
-                id: "bartowski/Llama-3.2-1B-Instruct-GGUF", revision: "067b946cf014b7c697f3654f621d577a3e3afd1c"
-            ),
-            name: "Llama 3.2 1B",
-            detail: "Модель Meta для диалогов и простых задач с текстом.",
-            file: HubFile(name: "Llama-3.2-1B-Instruct-Q4_K_M.gguf", size: 807_694_464)
-        )
-    ]
 }
 
 struct HuggingFaceClient: Sendable {

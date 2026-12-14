@@ -41,6 +41,11 @@ struct ModelDownload: Equatable, Identifiable, Sendable {
 @MainActor
 final class ModelLibrary: NSObject, ObservableObject, @preconcurrency URLSessionDownloadDelegate {
     static let shared = ModelLibrary()
+    private static let catalogDisplayNames = [
+        "bartowski/SmolLM2-135M-Instruct-GGUF/SmolLM2-135M-Instruct-Q4_K_M.gguf": "SmolLM2 135M",
+        "Qwen/Qwen2.5-0.5B-Instruct-GGUF/qwen2.5-0.5b-instruct-q4_k_m.gguf": "Qwen 2.5 0.5B",
+        "bartowski/Llama-3.2-1B-Instruct-GGUF/Llama-3.2-1B-Instruct-Q4_K_M.gguf": "Llama 3.2 1B"
+    ]
 
     @Published private(set) var installed: [InstalledModel] = []
     @Published private(set) var downloads: [String: ModelDownload] = [:]
@@ -87,7 +92,7 @@ final class ModelLibrary: NSObject, ObservableObject, @preconcurrency URLSession
         Self.fileURL(for: model)
     }
 
-    func download(_ file: HubFile, from repository: HubRepository, displayName: String? = nil) {
+    func download(_ file: HubFile, from repository: HubRepository) {
         let id = file.installationID(in: repository)
         guard downloads[id] == nil, !installed.contains(where: { $0.id == id }) else { return }
         do {
@@ -105,7 +110,7 @@ final class ModelLibrary: NSObject, ObservableObject, @preconcurrency URLSession
             let fallbackName = URL(fileURLWithPath: file.name).deletingPathExtension().lastPathComponent
             let record = PendingDownload(
                 id: id,
-                name: displayName ?? RecommendedModel.models.first(where: { $0.id == id })?.name ?? fallbackName,
+                name: Self.catalogDisplayNames[id] ?? fallbackName,
                 filename: file.name,
                 repositoryID: repository.id,
                 size: file.size,

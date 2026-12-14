@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 struct KonturRootView: View {
     @ObservedObject var chat: ChatStore
@@ -40,6 +41,10 @@ struct KonturRootView: View {
         }
         .allowsHitTesting(!historyIsOpen)
         .accessibilityHidden(historyIsOpen)
+        .gesture(ChatHistoryEdgeSwipe(
+            isEnabled: !historyIsOpen && !modelPickerOpen && presentedSheet == nil && chat.errorMessage == nil,
+            onSwipe: { setHistoryOpen(true) }
+        ))
         .overlay {
             historyOverlay
         }
@@ -76,16 +81,6 @@ struct KonturRootView: View {
                 setHistoryOpen(true)
             }
             .accessibilityIdentifier("openChatHistory")
-
-            Button {
-                present(.models)
-            } label: {
-                OrbitMark(isCompact: true)
-                    .frame(width: 44, height: 44)
-                    .modifier(KonturPanel(cornerRadius: 15))
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Модели")
 
             modelPicker
             KonturIconButton(title: "Новый чат", icon: "square.and.pencil", action: startChat)
@@ -348,6 +343,59 @@ struct KonturRootView: View {
     private func deleteChat(_ id: UUID) {
         if id == chat.currentChatID { draft = "" }
         chat.deleteChat(id)
+    }
+}
+
+private struct ChatHistoryEdgeSwipe: UIGestureRecognizerRepresentable {
+    let isEnabled: Bool
+    let onSwipe: () -> Void
+
+    func makeCoordinator(converter: CoordinateSpaceConverter) -> Coordinator {
+        Coordinator()
+    }
+
+    func makeUIGestureRecognizer(context: Context) -> UIPanGestureRecognizer {
+        let recognizer = UIPanGestureRecognizer()
+        recognizer.maximumNumberOfTouches = 1
+        recognizer.cancelsTouchesInView = false
+        recognizer.delegate = context.coordinator
+        recognizer.isEnabled = isEnabled
+        return recognizer
+    }
+
+    func updateUIGestureRecognizer(_ recognizer: UIPanGestureRecognizer, context: Context) {
+        if recognizer.isEnabled != isEnabled {
+            recognizer.isEnabled = isEnabled
+        }
+    }
+
+    func handleUIGestureRecognizerAction(_ recognizer: UIPanGestureRecognizer, context: Context) {
+        guard isEnabled, recognizer.state == .ended else { return }
+        let movement = recognizer.translation(in: recognizer.view?.window)
+        if movement.x >= 28 && movement.x >= abs(movement.y) {
+            onSwipe()
+        }
+    }
+
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            guard let window = touch.window else { return false }
+            let distanceFromEdge = touch.location(in: window).x - window.bounds.minX
+            return (0...32).contains(distanceFromEdge)
+        }
+
+        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            guard let pan = gestureRecognizer as? UIPanGestureRecognizer else { return false }
+            let velocity = pan.velocity(in: pan.view?.window)
+            return velocity.x > 0 && abs(velocity.y) <= velocity.x * 1.2
+        }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            otherGestureRecognizer.view is UIScrollView
+        }
     }
 }
 

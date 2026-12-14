@@ -59,7 +59,7 @@ struct ModelsSheet: View {
                     downloadSection
                 }
                 installedSection
-                recommendations
+                catalogLink
             }
             .padding(.horizontal, 18)
             .padding(.vertical, 16)
@@ -147,7 +147,7 @@ struct ModelsSheet: View {
                         Text("Моделей пока нет")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(KonturTheme.text)
-                        Text("Выберите модель ниже или найдите её в каталоге.")
+                        Text("Откройте каталог Hugging Face, чтобы скачать модель.")
                             .font(.caption)
                             .foregroundStyle(KonturTheme.muted)
                     }
@@ -231,56 +231,22 @@ struct ModelsSheet: View {
         }
     }
 
-    private var recommendations: some View {
-        VStack(alignment: .leading, spacing: 9) {
-            sectionTitle("Рекомендуемые модели")
-            VStack(spacing: 0) {
-                ForEach(RecommendedModel.models, id: \.id) { recommendation in
-                    recommendationRow(recommendation)
-                    if recommendation.id != RecommendedModel.models.last?.id {
-                        rowDivider
-                    }
-                }
-            }
-            .modifier(KonturPanel())
-
-            NavigationLink {
-                HubCatalogView(library: library, device: $device)
-            } label: {
-                HStack {
-                    Label("Каталог Hugging Face", systemImage: "magnifyingglass")
-                        .font(.subheadline.weight(.semibold))
-                    Spacer()
-                    Image(systemName: "chevron.right")
-                        .font(.caption.weight(.semibold))
-                }
-                .foregroundStyle(KonturTheme.accent)
-                .padding(14)
-                .modifier(KonturPanel(cornerRadius: 16))
-            }
-            .buttonStyle(.plain)
-        }
-    }
-
-    private func recommendationRow(_ recommendation: RecommendedModel) -> some View {
-        let file = recommendation.file
-        let repository = recommendation.repository
-
-        return HStack(alignment: .center, spacing: 10) {
-            VStack(alignment: .leading, spacing: 6) {
-                Text(recommendation.name)
+    private var catalogLink: some View {
+        NavigationLink {
+            HubCatalogView(library: library, device: $device)
+        } label: {
+            HStack {
+                Label("Каталог Hugging Face", systemImage: "magnifyingglass")
                     .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(KonturTheme.text)
-                Text(recommendation.detail)
-                    .font(.caption)
-                    .foregroundStyle(KonturTheme.muted)
-                    .fixedSize(horizontal: false, vertical: true)
-                ModelFootprintBadges(fileBytes: file.size, device: device)
+                Spacer()
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
             }
-            Spacer(minLength: 0)
-            ModelDownloadButton(library: library, repository: repository, file: file, displayName: recommendation.name)
+            .foregroundStyle(KonturTheme.accent)
+            .padding(14)
+            .modifier(KonturPanel(cornerRadius: 16))
         }
-        .padding(14)
+        .buttonStyle(.plain)
     }
 
     private func sectionTitle(_ title: String) -> some View {
@@ -330,7 +296,6 @@ struct ModelDownloadButton: View {
     @ObservedObject var library: ModelLibrary
     let repository: HubRepository
     let file: HubFile
-    var displayName: String? = nil
 
     var body: some View {
         let id = file.installationID(in: repository)
@@ -354,7 +319,7 @@ struct ModelDownloadButton: View {
             .accessibilityValue(download.fraction?.formatted(.percent.precision(.fractionLength(0))) ?? "Загрузка")
         } else {
             Button {
-                library.download(file, from: repository, displayName: displayName)
+                library.download(file, from: repository)
             } label: {
                 Image(systemName: "arrow.down.to.line")
                     .font(.system(size: 17, weight: .semibold))
@@ -363,7 +328,7 @@ struct ModelDownloadButton: View {
                     .background(KonturTheme.accent.opacity(0.10), in: RoundedRectangle(cornerRadius: 13))
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("Скачать \(displayName ?? file.name)")
+            .accessibilityLabel("Скачать \(file.name)")
         }
     }
 }

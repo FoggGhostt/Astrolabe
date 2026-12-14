@@ -5,16 +5,26 @@ struct ChatMarkdownView: View {
     let text: String
     var showsCodeCopy = true
     var highlightedCode: [CodeSyntaxInput: AttributedString] = [:]
+    var bodyTextStyle: Font.TextStyle = .body
     @State private var cache = ChatMarkdownCache()
+    @State private var inlineMathWidth: CGFloat = 0
 
     var body: some View {
         MarkdownBlocksView(
             blocks: cache.blocks(for: text),
             showsCodeCopy: showsCodeCopy,
             highlightedCode: highlightedCode,
-            interactive: true
+            interactive: true,
+            inlineMathWidth: inlineMathWidth,
+            bodyTextStyle: bodyTextStyle
         )
+        .font(.system(bodyTextStyle))
         .frame(maxWidth: .infinity, alignment: .leading)
+        .onGeometryChange(for: CGFloat.self) { geometry in
+            geometry.size.width
+        } action: { width in
+            inlineMathWidth = width
+        }
         .animation(nil, value: text)
     }
 
@@ -60,6 +70,8 @@ private struct MarkdownBlocksView: View {
     let showsCodeCopy: Bool
     let highlightedCode: [CodeSyntaxInput: AttributedString]
     let interactive: Bool
+    var inlineMathWidth: CGFloat = 0
+    var bodyTextStyle: Font.TextStyle = .body
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -74,11 +86,20 @@ private struct MarkdownBlocksView: View {
     private func content(of block: ChatMarkdownBlock) -> some View {
         switch block.content {
         case .paragraph(let text):
-            MarkdownInlineText(text: text, selectable: interactive)
+            if interactive, let pendingFormula = block.unclosedMathLaTeX {
+                MarkdownInlineText(text: AttributedString(pendingFormula), textStyle: bodyTextStyle)
+            } else {
+                MarkdownInlineText(
+                    text: text, selectable: interactive, inlineMathWidth: inlineMathWidth, textStyle: bodyTextStyle
+                )
+            }
         case .heading(let level, let text):
-            MarkdownInlineText(text: text, selectable: interactive)
-                .font(headingFont(level))
-                .accessibilityAddTraits(.isHeader)
+            let style = headingStyle(level)
+            MarkdownInlineText(
+                text: text, selectable: interactive, inlineMathWidth: inlineMathWidth, textStyle: style
+            )
+            .font(.system(style, weight: level <= 2 ? .bold : .semibold))
+            .accessibilityAddTraits(.isHeader)
         case .list(let items):
             VStack(alignment: .leading, spacing: 6) {
                 ForEach(items) { item in
@@ -87,7 +108,8 @@ private struct MarkdownBlocksView: View {
             }
         case .quote(let quote):
             let contents = MarkdownBlocksView(
-                blocks: quote, showsCodeCopy: showsCodeCopy, highlightedCode: highlightedCode, interactive: interactive
+                blocks: quote, showsCodeCopy: showsCodeCopy, highlightedCode: highlightedCode,
+                interactive: interactive, inlineMathWidth: inlineMathWidth - 24, bodyTextStyle: bodyTextStyle
             )
             if interactive {
                 contents
@@ -119,17 +141,12 @@ private struct MarkdownBlocksView: View {
                 ShortcutCodeBlock(language: language, text: highlight ?? AttributedString(source))
             }
         case .math(let formula):
-            let text = Text(verbatim: formula).font(.system(.body, design: .serif))
             if interactive {
-                ScrollView(.horizontal) {
-                    text.textSelection(.enabled)
-                        .fixedSize(horizontal: true, vertical: false)
-                        .padding(12)
-                }
-                .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
-                .modifier(KonturPanel(cornerRadius: 12))
+                MarkdownDisplayMath(latex: block.mathLaTeX, fallback: formula, textStyle: bodyTextStyle)
             } else {
-                text.fixedSize(horizontal: false, vertical: true)
+                Text(verbatim: formula)
+                    .font(.system(.body, design: .serif))
+                    .fixedSize(horizontal: false, vertical: true)
             }
         case .rule:
             if interactive {
@@ -146,16 +163,21 @@ private struct MarkdownBlocksView: View {
         }
     }
 
-    private func headingFont(_ level: Int) -> Font {
+    private func headingStyle(_ level: Int) -> Font.TextStyle {
+        if bodyTextStyle == .subheadline {
+            return level == 1 ? .headline : .subheadline
+        }
         switch level {
-        case 1: .title2.bold()
-        case 2: .title3.bold()
-        default: .headline
+        case 1: return .title2
+        case 2: return .title3
+        default: return .headline
         }
     }
 
     private func listRow(_ item: ChatMarkdownBlock.ListItem) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
+        let indent = CGFloat(min(item.depth, 4)) * 14
+        let markerWidth = max(15, CGFloat(item.marker.count) * 10)
+        return HStack(alignment: .firstTextBaseline, spacing: 8) {
             Group {
                 if let task = item.task {
                     Image(systemName: task ? "checkmark.square.fill" : "square")
@@ -169,19 +191,43 @@ private struct MarkdownBlocksView: View {
             .foregroundStyle(interactive ? KonturTheme.accent : Color.primary)
             .frame(minWidth: 15, alignment: .trailing)
 
-            MarkdownInlineText(text: item.text, selectable: interactive)
+            MarkdownInlineText(
+                text: item.text, selectable: interactive,
+                inlineMathWidth: inlineMathWidth - indent - markerWidth - 8, textStyle: bodyTextStyle
+            )
         }
-        .padding(.leading, CGFloat(min(item.depth, 4)) * 14)
+        .padding(.leading, indent)
     }
 }
 
 private struct MarkdownInlineText: View {
     let text: AttributedString
-    var selectable = true
+    let selectable: Bool
+    let inlineMathWidth: CGFloat
+    @ScaledMetric private var mathPointSize: CGFloat
+
+    init(
+        text: AttributedString,
+        selectable: Bool = true,
+        inlineMathWidth: CGFloat = 0,
+        textStyle: Font.TextStyle = .body
+    ) {
+        self.text = text
+        self.selectable = selectable
+        self.inlineMathWidth = inlineMathWidth
+        let pointSize: CGFloat
+        switch textStyle {
+        case .title2: pointSize = 22
+        case .title3: pointSize = 20
+        case .subheadline: pointSize = 15
+        default: pointSize = 17
+        }
+        _mathPointSize = ScaledMetric(wrappedValue: pointSize, relativeTo: textStyle)
+    }
 
     @ViewBuilder
     var body: some View {
-        let label = Text(text)
+        let label = renderedText
             .lineSpacing(4)
             .fixedSize(horizontal: false, vertical: true)
         if selectable {
@@ -189,6 +235,93 @@ private struct MarkdownInlineText: View {
         } else {
             label
         }
+    }
+
+    private var renderedText: Text {
+        guard selectable else { return Text(text) }
+        var result: Text?
+        var start = text.startIndex
+        for run in text.runs {
+            guard let formula = run[ChatInlineMathAttribute.self] else { continue }
+            if start < run.range.lowerBound {
+                let preceding = Text(AttributedString(text[start..<run.range.lowerBound]))
+                result = append(preceding, to: result)
+            }
+            let fallback = AttributedString(text[run.range])
+            let hasLink = run[AttributeScopes.FoundationAttributes.LinkAttribute.self] != nil
+            let fragment = hasLink ? Text(fallback) : renderFormula(formula, fallback: fallback)
+            result = append(fragment, to: result)
+            start = run.range.upperBound
+        }
+        guard let result else { return Text(text) }
+        guard start < text.endIndex else { return result }
+        return append(Text(AttributedString(text[start..<text.endIndex])), to: result)
+    }
+
+    private func renderFormula(_ formula: ChatInlineMath, fallback: AttributedString) -> Text {
+        guard inlineMathWidth > 0,
+              let image = ChatMathRenderer.render(formula.latex, pointSize: mathPointSize, displayMode: false),
+              image.size.width <= inlineMathWidth else {
+            return Text(verbatim: formula.source)
+        }
+        return Text(Image(uiImage: image).renderingMode(.template))
+            // Text places an inline image's bottom on the baseline, ignoring UIImage's baseline metadata.
+            .baselineOffset(-(image.baselineOffsetFromBottom ?? 0))
+            .accessibilityLabel(Text(verbatim: String(fallback.characters)))
+    }
+
+    private func append(_ suffix: Text, to prefix: Text?) -> Text {
+        guard let prefix else { return suffix }
+        return Text("\(prefix)\(suffix)")
+    }
+}
+
+private struct MarkdownDisplayMath: View {
+    let latex: String?
+    let fallback: String
+    let textStyle: Font.TextStyle
+    @ScaledMetric private var mathPointSize: CGFloat
+
+    init(latex: String?, fallback: String, textStyle: Font.TextStyle) {
+        self.latex = latex
+        self.fallback = fallback
+        self.textStyle = textStyle
+        _mathPointSize = ScaledMetric(wrappedValue: textStyle == .subheadline ? 18 : 21, relativeTo: textStyle)
+    }
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            formula
+            ScrollView(.horizontal) {
+                formula
+            }
+            .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .modifier(KonturPanel(cornerRadius: 12))
+    }
+
+    private var formula: some View {
+        Group {
+            if let latex,
+               let image = ChatMathRenderer.render(latex, pointSize: mathPointSize, displayMode: true) {
+                Image(uiImage: image)
+                    .renderingMode(.template)
+                    .accessibilityLabel(Text(verbatim: fallback))
+                    .accessibilityIdentifier("chatDisplayMath")
+                    .contextMenu {
+                        Button("Скопировать формулу", systemImage: "doc.on.doc") {
+                            UIPasteboard.general.string = latex
+                        }
+                    }
+            } else {
+                Text(verbatim: latex ?? fallback)
+                    .font(.system(textStyle, design: .serif))
+                    .textSelection(.enabled)
+            }
+        }
+        .fixedSize(horizontal: true, vertical: false)
+        .padding(12)
     }
 }
 
@@ -297,7 +430,6 @@ private struct MarkdownCodeView: View {
                 ScrollView(.horizontal) {
                     Text(codeText)
                         .font(.system(.footnote, design: .monospaced))
-                        .foregroundStyle(KonturTheme.text)
                         .lineSpacing(3)
                         .textSelection(.enabled)
                         .fixedSize(horizontal: true, vertical: true)
@@ -330,6 +462,8 @@ private struct MarkdownTableView: View {
     let header: [AttributedString]
     let alignments: [ChatMarkdownBlock.ColumnAlignment]
     let rows: [ChatMarkdownBlock.TableRow]
+    private let maxColumnWidth: CGFloat = 230
+    private let cellPadding: CGFloat = 12
 
     var body: some View {
         ScrollView(.horizontal) {
@@ -349,11 +483,13 @@ private struct MarkdownTableView: View {
         GridRow {
             ForEach(cells.indices, id: \.self) { column in
                 let alignment = stackAlignment(alignments[column])
-                MarkdownInlineText(text: cells[column])
+                MarkdownInlineText(
+                    text: cells[column], inlineMathWidth: maxColumnWidth - cellPadding * 2, textStyle: .subheadline
+                )
                     .font(isHeader ? .subheadline.weight(.semibold) : .subheadline)
-                    .padding(.horizontal, 12)
+                    .padding(.horizontal, cellPadding)
                     .padding(.vertical, 9)
-                    .frame(minWidth: 70, maxWidth: 230, maxHeight: .infinity, alignment: alignment)
+                    .frame(minWidth: 70, maxWidth: maxColumnWidth, maxHeight: .infinity, alignment: alignment)
                     .background(isHeader ? KonturTheme.raised : KonturTheme.surface)
                     .overlay(alignment: .bottom) {
                         Rectangle().fill(KonturTheme.line).frame(height: 1)

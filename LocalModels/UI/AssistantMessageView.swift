@@ -15,53 +15,41 @@ struct AssistantMessageView: View, Equatable {
     }
 
     var body: some View {
-        HStack(alignment: .top, spacing: 9) {
-            OrbitMark(isCompact: true)
-                .frame(width: 32, height: 32)
-                .modifier(KonturPanel(cornerRadius: 10))
-                .accessibilityHidden(true)
+        VStack(alignment: .leading, spacing: 10) {
+            if let reasoning {
+                ReasoningPanel(text: reasoning, isGenerating: isGenerating)
+            }
 
-            VStack(alignment: .leading, spacing: 10) {
-                Text("Ответ модели")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(KonturTheme.muted)
-
-                if let reasoning {
-                    ReasoningPanel(text: reasoning, isGenerating: isGenerating)
-                }
-
-                if hasAnswer {
-                    ChatMarkdownView(text: message.text)
-                        .accessibilityIdentifier("modelAnswer")
-                        .contextMenu {
-                            Button {
-                                UIPasteboard.general.string = message.text
-                            } label: {
-                                Label("Скопировать ответ", systemImage: "doc.on.doc")
-                            }
+            if hasAnswer {
+                ChatMarkdownView(text: message.text)
+                    .accessibilityIdentifier("modelAnswer")
+                    .contextMenu {
+                        Button {
+                            UIPasteboard.general.string = message.text
+                        } label: {
+                            Label("Скопировать ответ", systemImage: "doc.on.doc")
                         }
-                } else if reasoning == nil && isGenerating {
-                    HStack(spacing: 8) {
-                        ProgressView().tint(KonturTheme.accent)
-                        Text("Подготовка ответа…")
                     }
+            } else if reasoning == nil && isGenerating {
+                HStack(spacing: 8) {
+                    ProgressView().tint(KonturTheme.accent)
+                    Text("Подготовка ответа…")
+                }
+                .font(.subheadline)
+                .foregroundStyle(KonturTheme.muted)
+            } else if !isGenerating && message.reachedContextLimit != true {
+                Text("Финальный ответ не был сгенерирован.")
                     .font(.subheadline)
                     .foregroundStyle(KonturTheme.muted)
-                } else if !isGenerating && message.reachedContextLimit != true {
-                    Text("Финальный ответ не был сгенерирован.")
-                        .font(.subheadline)
-                        .foregroundStyle(KonturTheme.muted)
-                }
-
-                if message.reachedContextLimit == true {
-                    Text("Достигнут предел контекста. Ответ может быть неполным.")
-                        .font(.caption)
-                        .foregroundStyle(KonturTheme.muted)
-                }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.top, 5)
+
+            if message.reachedContextLimit == true {
+                Text("Достигнут предел контекста. Ответ может быть неполным.")
+                    .font(.caption)
+                    .foregroundStyle(KonturTheme.muted)
+            }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -129,13 +117,9 @@ private struct ReasoningScrollView: View {
 
     var body: some View {
         ScrollView {
-            Text(verbatim: text)
-                .font(.subheadline)
+            ChatMarkdownView(text: text, showsCodeCopy: false, bodyTextStyle: .subheadline)
                 .foregroundStyle(KonturTheme.muted)
-                .lineSpacing(4)
-                .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(12)
-                .textSelection(.enabled)
         }
         .scrollBounceBehavior(.basedOnSize)
         .scrollPosition($scrollPosition)

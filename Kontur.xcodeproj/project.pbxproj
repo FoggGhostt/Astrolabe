@@ -8,6 +8,7 @@
 
 /* Begin PBXBuildFile section */
 		A10000000000000000000019 /* Vendor/llama.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = A10000000000000000000018 /* Vendor/llama.xcframework */; };
+		A1000000000000000000001B /* SwiftMath in Frameworks */ = {isa = PBXBuildFile; productRef = A1000000000000000000001D /* SwiftMath */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -28,6 +29,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				A10000000000000000000019 /* Vendor/llama.xcframework in Frameworks */,
+				A1000000000000000000001B /* SwiftMath in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -73,6 +75,9 @@
 				A10000000000000000000003 /* LocalModels */,
 			);
 			name = Kontur;
+			packageProductDependencies = (
+				A1000000000000000000001D /* SwiftMath */,
+			);
 			productName = Kontur;
 			productReference = A10000000000000000000006 /* Kontur.app */;
 			productType = "com.apple.product-type.application";
@@ -96,6 +101,9 @@
 				Base,
 			);
 			mainGroup = A10000000000000000000002;
+			packageReferences = (
+				A1000000000000000000001C /* XCRemoteSwiftPackageReference "SwiftMath" */,
+			);
 			productRefGroup = A10000000000000000000004 /* Products */;
 			projectDirPath = "";
 			projectRoot = "";
@@ -189,6 +197,25 @@
 			defaultConfigurationName = Release;
 		};
 /* End XCConfigurationList section */
+
+/* Begin XCRemoteSwiftPackageReference section */
+		A1000000000000000000001C /* XCRemoteSwiftPackageReference "SwiftMath" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/mgriebling/SwiftMath.git";
+			requirement = {
+				kind = exactVersion;
+				version = 1.7.3;
+			};
+		};
+/* End XCRemoteSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		A1000000000000000000001D /* SwiftMath */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = A1000000000000000000001C /* XCRemoteSwiftPackageReference "SwiftMath" */;
+			productName = SwiftMath;
+		};
+/* End XCSwiftPackageProductDependency section */
 	};
 	rootObject = A10000000000000000000001 /* Project object */;
 }
