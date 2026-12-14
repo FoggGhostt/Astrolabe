@@ -1,0 +1,547 @@
+import Foundation
+import OSLog
+import llama
+import os
+
+struct LlamaMessage: Sendable {
+    let role: String
+    let content: String
+}
+
+enum LlamaError: LocalizedError {
+    case missingModel
+    case modelLoad
+    case unsupportedModel
+    case memoryExhausted
+    case contextCreation
+    case promptTooLong
+    case invalidPrompt
+    case generationFailed
+
+    var errorDescription: String? {
+        switch self {
+        case .missingModel:
+            "Файл модели отсутствует. Загрузите модель заново."
+        case .modelLoad:
+            "Не удалось открыть модель. Проверьте совместимость GGUF или попробуйте файл меньшего размера."
+        case .unsupportedModel:
+            "Эта модель не поддерживает локальную генерацию текста."
+        case .memoryExhausted:
+            "iOS не оставила приложению свободной памяти. Попробуйте модель меньшего размера."
+        case .contextCreation:
+            "Не удалось выделить память для модели. Попробуйте модель меньшего размера."
+        case .promptTooLong:
+            "Запрос не помещается в контекст модели. Попробуйте сократить текст."
+        case .invalidPrompt:
+            "Введите текст запроса."
+        case .generationFailed:
+            "Модель остановилась во время генерации. Попробуйте повторить запрос."
+        }
+    }
+}
+
+final class LlamaRuntime: @unchecked Sendable {
+    static let shared = LlamaRuntime()
+    private static let log = Logger(subsystem: "dev.kontur.localmodels", category: "llama.cpp")
+    private static let backend: Void = {
+        llama_log_set({ level, message, _ in
+            guard let message else { return }
+            if level == GGML_LOG_LEVEL_ERROR {
+                log.error("\(String(cString: message), privacy: .private)")
+            } else if level == GGML_LOG_LEVEL_WARN {
+                log.warning("\(String(cString: message), privacy: .private)")
+            }
+        }, nil)
+        llama_backend_init()
+    }()
+
+    // llama.cpp contexts and cached models are accessed only on this queue.
+    private let worker = DispatchQueue(label: "LocalModels.llama", qos: .userInitiated)
+    private var cachedModel: LoadedModel?
+    private var cacheGeneration = 0
+
+    private init() {}
+
+    func generate(
+        modelURL: URL,
+        messages: [LlamaMessage],
+        maxTokens: Int = 384,
+        useGPU: Bool = true
+    ) -> AsyncThrowingStream<String, Error> {
+        stream(modelURL: modelURL, messages: messages, maxTokens: maxTokens, useGPU: useGPU, enableReasoning: false) {
+            if case let .answer(text) = $0 { return text }
+            return nil
+        }
+    }
+
+    func generateDeltas(
+        modelURL: URL,
+        messages: [LlamaMessage],
+        useGPU: Bool = true,
+        enableReasoning: Bool = true
+    ) -> AsyncThrowingStream<LlamaDelta, Error> {
+        stream(modelURL: modelURL, messages: messages, maxTokens: nil, useGPU: useGPU, enableReasoning: enableReasoning) { $0 }
+    }
+
+    private func stream<Output: Sendable>(
+        modelURL: URL,
+        messages: [LlamaMessage],
+        maxTokens: Int?,
+        useGPU: Bool,
+        enableReasoning: Bool,
+        map: @escaping @Sendable (LlamaDelta) -> Output?
+    ) -> AsyncThrowingStream<Output, Error> {
+        let cancellation = GenerationCancellation()
+        return AsyncThrowingStream { continuation in
+            continuation.onTermination = { termination in
+                if case .cancelled = termination { cancellation.cancel() }
+            }
+            worker.async {
+                do {
+                    try cancellation.check()
+                    try self.run(
+                        modelURL: modelURL,
+                        messages: messages,
+                        maxTokens: maxTokens,
+                        useGPU: useGPU,
+                        enableReasoning: enableReasoning,
+                        cancellation: cancellation
+                    ) { delta in
+                        if let output = map(delta), case .terminated = continuation.yield(output) {
+                            cancellation.cancel()
+                        }
+                    }
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+            }
+        }
+    }
+
+    private func run(
+        modelURL: URL,
+        messages: [LlamaMessage],
+        maxTokens: Int?,
+        useGPU: Bool,
+        enableReasoning: Bool,
+        cancellation: GenerationCancellation,
+        emit: (LlamaDelta) -> Void
+    ) throws {
+        guard messages.contains(where: {
+            $0.role == "user" && !$0.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }) else { throw LlamaError.invalidPrompt }
+
+        cacheGeneration &+= 1
+        let generation = cacheGeneration
+        defer {
+            worker.asyncAfter(deadline: .now() + .seconds(30)) { [weak self] in
+                guard let self, self.cacheGeneration == generation else { return }
+                self.cachedModel = nil
+            }
+        }
+
+        #if targetEnvironment(simulator)
+        let wantsGPU = false
+        #else
+        let wantsGPU = useGPU
+        #endif
+        let loadedModel = try loadModel(at: modelURL, wantsGPU: wantsGPU, cancellation: cancellation)
+        let model = loadedModel.pointer
+        guard llama_model_has_decoder(model), !llama_model_has_encoder(model),
+              let vocabulary = llama_model_get_vocab(model)
+        else { throw LlamaError.unsupportedModel }
+
+        let contextLimit = min(ModelCompatibility.contextWindowLimit, Int(llama_model_n_ctx_train(model)))
+        guard contextLimit > 8 else { throw LlamaError.unsupportedModel }
+        let batchSize = min(128, contextLimit)
+        let threads = min(4, max(1, ProcessInfo.processInfo.activeProcessorCount - 1))
+        let cancellationPointer = Unmanaged.passUnretained(cancellation).toOpaque()
+
+        var parameters = llama_context_default_params()
+        parameters.n_ctx = UInt32(contextLimit)
+        parameters.n_batch = UInt32(batchSize)
+        parameters.n_ubatch = UInt32(batchSize)
+        parameters.n_threads = Int32(threads)
+        parameters.n_threads_batch = Int32(threads)
+        parameters.offload_kqv = loadedModel.usesGPU
+        parameters.op_offload = loadedModel.usesGPU
+        parameters.abort_callback = { pointer in
+            guard let pointer else { return false }
+            return Unmanaged<GenerationCancellation>.fromOpaque(pointer).takeUnretainedValue().isCancelled
+        }
+        parameters.abort_callback_data = cancellationPointer
+        try checkAvailableMemory()
+        guard let context = llama_init_from_model(model, parameters) else {
+            try cancellation.check()
+            throw LlamaError.contextCreation
+        }
+        defer { llama_free(context) }
+
+        let contextSize = min(contextLimit, Int(llama_n_ctx(context)))
+        // Make room for a reply when pruning chat history. Chat can then use
+        // all the context that remains after the actual prompt.
+        let outputReserve = max(1, min(maxTokens ?? contextSize, contextSize / 4))
+        let promptLimit = contextSize - outputReserve
+        let prompt = try promptTokens(
+            messages, model: model, vocabulary: vocabulary,
+            limit: promptLimit, lastTurnLimit: maxTokens == nil ? contextSize - 1 : promptLimit,
+            enableReasoning: enableReasoning
+        )
+        let outputLimit = maxTokens == nil ? contextSize - prompt.tokens.count : outputReserve
+        try cancellation.check()
+
+        guard let batch = llama_batch_ext_init(context) else { throw LlamaError.contextCreation }
+        defer { llama_batch_ext_free(batch) }
+        guard let sampler = llama_sampler_chain_init(llama_sampler_chain_default_params()) else {
+            throw LlamaError.contextCreation
+        }
+        defer { llama_sampler_free(sampler) }
+        llama_sampler_chain_add(sampler, llama_sampler_init_top_k(40))
+        llama_sampler_chain_add(sampler, llama_sampler_init_top_p(0.9, 1))
+        llama_sampler_chain_add(sampler, llama_sampler_init_temp(0.7))
+        llama_sampler_chain_add(sampler, llama_sampler_init_dist(LLAMA_DEFAULT_SEED))
+
+        for start in stride(from: 0, to: prompt.tokens.count, by: batchSize) {
+            let end = min(start + batchSize, prompt.tokens.count)
+            try decode(
+                prompt.tokens[start..<end], batch: batch, context: context,
+                position: start, lastLogit: end == prompt.tokens.count, cancellation: cancellation
+            )
+        }
+
+        var utf8 = TokenText()
+        var output = LlamaOutput(format: prompt.format, startsInReasoning: prompt.startsInReasoning)
+        let reasoningBudget = max(1, min(outputReserve, outputLimit) / (enableReasoning ? 2 : 4))
+        var reasoningTokens = 0
+        var generatedTokens = 0
+        while generatedTokens < outputLimit {
+            try cancellation.check()
+            let token = llama_sampler_sample(sampler, context, -1)
+            if llama_vocab_is_eog(vocabulary, token) { break }
+            let piece = try outputBytes(token, vocabulary: vocabulary, format: prompt.format)
+            output.append(utf8.append(piece)).forEach(emit)
+            let position = prompt.tokens.count + generatedTokens
+            generatedTokens += 1
+            if generatedTokens == outputLimit { break }
+
+            var inputs = [token]
+            if output.isReasoning {
+                reasoningTokens += 1
+                if reasoningTokens == reasoningBudget, let end = prompt.format.thinkingEnd {
+                    // Send the closing delimiter through the model's context so the remaining
+                    // token budget is available for the answer.
+                    let closing = try tokenize(end, vocabulary: vocabulary, parseSpecial: true, addSpecial: false)
+                    if generatedTokens + closing.count < outputLimit {
+                        inputs.append(contentsOf: closing)
+                        generatedTokens += closing.count
+                        closing.forEach { llama_sampler_accept(sampler, $0) }
+                        output.append(utf8.finish()).forEach(emit)
+                        output.finish().forEach(emit)
+                        output.append(end).forEach(emit)
+                    }
+                }
+            }
+            try decode(
+                inputs[...], batch: batch, context: context,
+                position: position, lastLogit: true, cancellation: cancellation
+            )
+        }
+        try cancellation.check()
+        output.append(utf8.finish()).forEach(emit)
+        output.finish().forEach(emit)
+        if maxTokens == nil, generatedTokens == outputLimit {
+            emit(.contextLimit)
+        }
+    }
+
+    private func loadModel(at url: URL, wantsGPU: Bool, cancellation: GenerationCancellation) throws -> LoadedModel {
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path) else {
+            throw LlamaError.missingModel
+        }
+        let fileNumber = (attributes[.systemFileNumber] as? NSNumber)?.uint64Value
+        _ = Self.backend
+        let usesGPU = wantsGPU && llama_supports_gpu_offload()
+        if let fileNumber, let cachedModel, cachedModel.url == url,
+           cachedModel.fileNumber == fileNumber, cachedModel.usesGPU == usesGPU {
+            return cachedModel
+        }
+        cachedModel = nil
+        try checkAvailableMemory()
+
+        var parameters = llama_model_default_params()
+        parameters.n_gpu_layers = usesGPU ? -1 : 0
+        parameters.progress_callback = { _, pointer in
+            guard let pointer else { return true }
+            return !Unmanaged<GenerationCancellation>.fromOpaque(pointer).takeUnretainedValue().isCancelled
+        }
+        parameters.progress_callback_user_data = Unmanaged.passUnretained(cancellation).toOpaque()
+        let pointer: OpaquePointer?
+        if usesGPU {
+            pointer = llama_model_load_from_file(url.path, parameters)
+        } else {
+            // An empty offload list keeps CPU inference independent of Metal in Shortcuts.
+            var noGPU: ggml_backend_dev_t?
+            pointer = withUnsafeMutablePointer(to: &noGPU) { devices in
+                parameters.devices = devices
+                return llama_model_load_from_file(url.path, parameters)
+            }
+        }
+        guard let pointer else {
+            try cancellation.check()
+            throw LlamaError.modelLoad
+        }
+        let model = LoadedModel(pointer: pointer, url: url, fileNumber: fileNumber, usesGPU: usesGPU)
+        cachedModel = model
+        return model
+    }
+
+    private func checkAvailableMemory() throws {
+        #if os(iOS) && !targetEnvironment(simulator)
+        // File-size estimates can overstate physical allocations for mapped GGUF
+        // weights. Only refuse here when iOS reports no allocation budget at all.
+        guard os_proc_available_memory() > 0 else { throw LlamaError.memoryExhausted }
+        #endif
+    }
+
+    private func decode(
+        _ tokens: ArraySlice<llama_token>,
+        batch: OpaquePointer,
+        context: OpaquePointer,
+        position: Int,
+        lastLogit: Bool,
+        cancellation: GenerationCancellation
+    ) throws {
+        try cancellation.check()
+        llama_batch_ext_clear(batch)
+        for (index, token) in tokens.enumerated() {
+            let entry = llama_batch_ext_add_token(batch, 0, token)
+            var tokenPosition = llama_pos(position + index)
+            guard entry >= 0,
+                  llama_batch_ext_set_pos(batch, entry, &tokenPosition),
+                  llama_batch_ext_set_output_logits(batch, entry, lastLogit && index == tokens.count - 1)
+            else { throw LlamaError.generationFailed }
+        }
+        let status = autoreleasepool { llama_process(context, LLAMA_PROCESS_TYPE_DECODE, batch) }
+        try cancellation.check()
+        guard status == 0 else { throw LlamaError.generationFailed }
+    }
+
+    private func promptTokens(
+        _ messages: [LlamaMessage],
+        model: OpaquePointer,
+        vocabulary: OpaquePointer,
+        limit: Int,
+        lastTurnLimit: Int,
+        enableReasoning: Bool
+    ) throws -> (tokens: [llama_token], format: LlamaOutputFormat, startsInReasoning: Bool) {
+        guard let lastUser = messages.lastIndex(where: { $0.role == "user" }) else {
+            throw LlamaError.invalidPrompt
+        }
+        let template = llama_model_chat_template(model, nil)
+        let source = template.map { String(cString: $0) } ?? ""
+        let outputFormat = outputFormat(for: source, vocabulary: vocabulary)
+        let system = messages.prefix(while: { $0.role == "system" })
+        let conversation = messages[system.endIndex...lastUser]
+        var firstTurn = conversation.startIndex
+        while true {
+            let history = Array(system) + conversation[firstTurn...]
+            let formatted = try format(
+                history, template: template, source: source,
+                outputFormat: outputFormat, enableReasoning: enableReasoning
+            )
+            let tokens = try tokenize(formatted.text, vocabulary: vocabulary, parseSpecial: formatted.usesTemplate)
+            let currentLimit = firstTurn == lastUser ? lastTurnLimit : limit
+            if !tokens.isEmpty && tokens.count <= currentLimit {
+                let tail = formatted.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                let startsInReasoning = outputFormat == .think && tail.hasSuffix("<think>")
+                    || outputFormat == .gemma4 && tail.hasSuffix("<|channel>thought")
+                return (tokens, outputFormat, startsInReasoning)
+            }
+            let nextUser = conversation[(firstTurn + 1)...].firstIndex(where: { $0.role == "user" })
+            guard let nextUser else { throw LlamaError.promptTooLong }
+            firstTurn = nextUser
+        }
+    }
+
+    private func format(
+        _ messages: [LlamaMessage],
+        template: UnsafePointer<CChar>?,
+        source: String,
+        outputFormat: LlamaOutputFormat,
+        enableReasoning: Bool
+    ) throws -> (text: String, usesTemplate: Bool) {
+        if outputFormat == .gemma4 {
+            let system = messages.prefix(while: { $0.role == "system" })
+            var prompt = ""
+            if enableReasoning || !system.isEmpty {
+                prompt = "<|turn>system\n"
+                if enableReasoning { prompt += "<|think|>\n" }
+                prompt += system.map { $0.content.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .joined(separator: "\n\n")
+                prompt += "<turn|>\n"
+            }
+            for message in messages.dropFirst(system.count) {
+                let role = message.role == "assistant" ? "model" : message.role
+                let text = message.content.trimmingCharacters(in: .whitespacesAndNewlines)
+                prompt += "<|turn>\(role)\n\(text)<turn|>\n"
+            }
+            return (prompt + "<|turn>model\n", true)
+        }
+
+        if let template {
+            var chat: [llama_chat_message] = []
+            defer {
+                for message in chat {
+                    free(UnsafeMutablePointer(mutating: message.role))
+                    free(UnsafeMutablePointer(mutating: message.content))
+                }
+            }
+            for message in messages {
+                guard let role = strdup(message.role) else { throw LlamaError.contextCreation }
+                guard let text = strdup(message.content.replacingOccurrences(of: "\0", with: "\u{fffd}")) else {
+                    free(role)
+                    throw LlamaError.contextCreation
+                }
+                chat.append(llama_chat_message(role: UnsafePointer(role), content: UnsafePointer(text)))
+            }
+            let length = llama_chat_apply_template(template, chat, chat.count, true, nil, 0)
+            if length > 0 && length < Int32.max {
+                var text = [CChar](repeating: 0, count: Int(length) + 1)
+                if llama_chat_apply_template(template, chat, chat.count, true, &text, Int32(text.count)) == length {
+                    let decoded = String(decoding: text.prefix(Int(length)).map(UInt8.init(bitPattern:)), as: UTF8.self)
+                    return (seedReasoning(decoded, source: source, outputFormat: outputFormat, enabled: enableReasoning), true)
+                }
+            }
+        }
+        let plainText = messages.map { "\($0.role.capitalized): \($0.content)" }.joined(separator: "\n\n")
+        return (plainText + "\n\nAssistant:", false)
+    }
+
+    private func seedReasoning(
+        _ prompt: String, source: String, outputFormat: LlamaOutputFormat, enabled: Bool
+    ) -> String {
+        guard outputFormat == .think else { return prompt }
+        if prompt.hasSuffix("<|im_start|>assistant\n"), source.contains("enable_thinking") {
+            return prompt + (enabled ? "<think>\n" : "<think>\n\n</think>\n\n")
+        }
+        if prompt.hasSuffix("<｜Assistant｜>") {
+            if enabled && (source.contains("enable_thinking") || source.contains("<｜Assistant｜><think>")) {
+                return prompt + "<think>\n"
+            }
+            if !enabled && source.contains("enable_thinking") {
+                return prompt + "<think></think>"
+            }
+        }
+        return prompt
+    }
+
+    private func outputFormat(for source: String, vocabulary: OpaquePointer) -> LlamaOutputFormat {
+        if source.contains("<|turn>"), source.contains("<turn|>") {
+            return .gemma4
+        }
+        if source.contains("<think>"), source.contains("</think>") {
+            return .think
+        }
+        let tagAttributes = LLAMA_TOKEN_ATTR_CONTROL.rawValue | LLAMA_TOKEN_ATTR_USER_DEFINED.rawValue
+        let hasTags = ["<think>", "</think>"].allSatisfy { tag in
+            var token: llama_token = 0
+            let count = llama_tokenize(vocabulary, tag, Int32(tag.utf8.count), &token, 1, false, true)
+            return count == 1 && (llama_vocab_get_attr(vocabulary, token).rawValue & tagAttributes) != 0
+        }
+        return hasTags ? .think : .plain
+    }
+
+    private func tokenize(
+        _ text: String, vocabulary: OpaquePointer, parseSpecial: Bool, addSpecial: Bool = true
+    ) throws -> [llama_token] {
+        guard let length = Int32(exactly: text.utf8.count) else { throw LlamaError.promptTooLong }
+        return try text.withCString { string in
+            let size = llama_tokenize(vocabulary, string, length, nil, 0, addSpecial, parseSpecial)
+            guard size < 0 && size != Int32.min else { throw LlamaError.invalidPrompt }
+            var tokens = [llama_token](repeating: 0, count: Int(-size))
+            let count = llama_tokenize(vocabulary, string, length, &tokens, -size, addSpecial, parseSpecial)
+            guard count > 0 else { throw LlamaError.invalidPrompt }
+            tokens.removeLast(tokens.count - Int(count))
+            return tokens
+        }
+    }
+
+    private func outputBytes(
+        _ token: llama_token, vocabulary: OpaquePointer, format: LlamaOutputFormat
+    ) throws -> [UInt8] {
+        let visible = try tokenBytes(token, vocabulary: vocabulary, includeSpecial: false)
+        guard visible.isEmpty, format != .plain else { return visible }
+        let special = try tokenBytes(token, vocabulary: vocabulary, includeSpecial: true)
+        return format.includesControlToken(String(decoding: special, as: UTF8.self)) ? special : []
+    }
+
+    private func tokenBytes(
+        _ token: llama_token, vocabulary: OpaquePointer, includeSpecial: Bool
+    ) throws -> [UInt8] {
+        var bytes = [CChar](repeating: 0, count: 32)
+        var count = llama_token_to_piece(vocabulary, token, &bytes, Int32(bytes.count), 0, includeSpecial)
+        if count < 0 && count != Int32.min {
+            bytes = [CChar](repeating: 0, count: Int(-count))
+            count = llama_token_to_piece(vocabulary, token, &bytes, Int32(bytes.count), 0, includeSpecial)
+        }
+        guard count >= 0 else { throw LlamaError.generationFailed }
+        return bytes.prefix(Int(count)).map(UInt8.init(bitPattern:))
+    }
+}
+
+private final class LoadedModel {
+    let pointer: OpaquePointer
+    let url: URL
+    let fileNumber: UInt64?
+    let usesGPU: Bool
+
+    init(pointer: OpaquePointer, url: URL, fileNumber: UInt64?, usesGPU: Bool) {
+        self.pointer = pointer
+        self.url = url
+        self.fileNumber = fileNumber
+        self.usesGPU = usesGPU
+    }
+
+    deinit { llama_model_free(pointer) }
+}
+
+private final class GenerationCancellation: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+
+    var isCancelled: Bool { lock.withLock { cancelled } }
+
+    func cancel() { lock.withLock { cancelled = true } }
+
+    func check() throws {
+        if isCancelled { throw CancellationError() }
+    }
+}
+
+private struct TokenText {
+    private var pending: [UInt8] = []
+
+    mutating func append(_ bytes: [UInt8]) -> String {
+        pending.append(contentsOf: bytes)
+        guard let lastLead = pending.lastIndex(where: { $0 & 0xC0 != 0x80 }) else {
+            return finish()
+        }
+        let expectedLength: Int
+        switch pending[lastLead] {
+        case 0xC2...0xDF: expectedLength = 2
+        case 0xE0...0xEF: expectedLength = 3
+        case 0xF0...0xF4: expectedLength = 4
+        default: expectedLength = 1
+        }
+        guard pending.count - lastLead < expectedLength else { return finish() }
+        let text = String(decoding: pending[..<lastLead], as: UTF8.self)
+        pending.removeFirst(lastLead)
+        return text
+    }
+
+    mutating func finish() -> String {
+        defer { pending.removeAll(keepingCapacity: true) }
+        return String(decoding: pending, as: UTF8.self)
+    }
+}

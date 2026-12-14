@@ -1,0 +1,220 @@
+import Darwin
+import Foundation
+
+actor GGUFMemoryReader {
+    static let shared = GGUFMemoryReader()
+    private static let maximumHeaderBytes = 32 * 1_048_576
+
+    private struct Entry {
+        let installedAt: Date
+        let fileSize: Int64
+        let metadata: ModelMemoryMetadata?
+    }
+
+    private var cache: [String: Entry] = [:]
+
+    func metadata(for model: InstalledModel) -> ModelMemoryMetadata? {
+        if let entry = cache[model.id],
+           entry.installedAt == model.installedAt, entry.fileSize == model.size {
+            return entry.metadata
+        }
+
+        guard !Task.isCancelled else { return nil }
+        var result = Self.metadata(at: ModelLibrary.fileURL(for: model))
+        if result?.toolSupport != .declared, result?.toolSupport != .unsupported,
+           let persisted = model.toolSupport, persisted != .unknown {
+            var metadata = result ?? ModelMemoryMetadata()
+            metadata.toolSupport = persisted
+            result = metadata
+        }
+        if cache.count >= 128 { cache.removeAll(keepingCapacity: true) }
+        cache[model.id] = Entry(installedAt: model.installedAt, fileSize: model.size, metadata: result)
+        return result
+    }
+
+    nonisolated static func metadata(at url: URL) -> ModelMemoryMetadata? {
+        guard let file = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? file.close() }
+        guard let length = try? file.seekToEnd(), length > 0 else { return nil }
+        let count = Int(min(length, UInt64(maximumHeaderBytes)))
+        guard let address = mmap(nil, count, PROT_READ, MAP_PRIVATE, file.fileDescriptor, 0),
+              address != MAP_FAILED else { return nil }
+        defer { munmap(address, count) }
+        // The metadata cursor reads lengths and skips vocabulary data. It stops before the tensor table.
+        return metadata(in: Data(bytesNoCopy: address, count: count, deallocator: .none))
+    }
+
+    nonisolated static func metadata(in header: Data) -> ModelMemoryMetadata? {
+        var reader = GGUFHeaderReader(data: header)
+        return reader.metadata()
+    }
+}
+
+private struct GGUFHeaderReader {
+    private enum ValueType: UInt32 {
+        case uint8, int8, uint16, int16, uint32, int32, float32, bool, string, array, uint64, int64, float64
+
+        var byteWidth: Int? {
+            switch self {
+            case .uint8, .int8, .bool: 1
+            case .uint16, .int16: 2
+            case .uint32, .int32, .float32: 4
+            case .uint64, .int64, .float64: 8
+            case .string, .array: nil
+            }
+        }
+    }
+
+    private static let numericFields: Set<String> = [
+        "context_length", "block_count", "embedding_length", "attention.head_count",
+        "attention.head_count_kv", "attention.key_length", "attention.key_length_swa",
+        "attention.value_length", "attention.value_length_swa"
+    ]
+    private static let chatTemplateKey = "tokenizer.chat_template"
+
+    let data: Data
+    private var offset = 0
+    private var bigEndian = false
+
+    init(data: Data) {
+        self.data = data
+    }
+
+    mutating func metadata() -> ModelMemoryMetadata? {
+        guard data.starts(with: [0x47, 0x47, 0x55, 0x46]), advance(4),
+              let version = read(UInt32.self) else { return nil }
+        guard version == 2 || version == 3 || version == 0x03000000 else { return nil }
+        bigEndian = version == 0x03000000
+        guard read(UInt64.self) != nil, let count = read(UInt64.self) else { return nil }
+
+        var architecture: String?
+        var modelType: String?
+        var templateDeclaresTools = false
+        var remainingTemplateBytes = 256 * 1_024
+        var values: [String: Int] = [:]
+        for _ in 0..<min(count, 4096) {
+            guard let key = string(limit: 512), let type = valueType() else { break }
+            if type == .string, key == "general.architecture" || key == "general.type" {
+                guard let value = string(limit: 256) else { break }
+                if key == "general.architecture" { architecture = value }
+                else { modelType = value }
+            } else if type == .string, !templateDeclaresTools, remainingTemplateBytes > 0,
+                      key == Self.chatTemplateKey || key.hasPrefix(Self.chatTemplateKey + ".") {
+                let start = offset
+                if let template = string(limit: min(HubToolMetadata.maximumTemplateBytes, remainingTemplateBytes)) {
+                    remainingTemplateBytes -= template.utf8.count
+                    templateDeclaresTools = HubToolMetadata.hasToolCallingTemplate(template)
+                } else {
+                    offset = start
+                    if !skip(type) { break }
+                }
+            } else if let dot = key.firstIndex(of: "."),
+                      Self.numericFields.contains(String(key[key.index(after: dot)...])) {
+                let start = offset
+                if let number = positiveIntegerOrMaximum(type) {
+                    values[key] = number
+                } else {
+                    offset = start
+                    if !skip(type) { break }
+                }
+            } else if !skip(type) {
+                break
+            }
+        }
+
+        guard architecture != nil || modelType != nil || templateDeclaresTools else { return nil }
+        func value(_ key: String) -> Int? {
+            guard let architecture else { return nil }
+            return values["\(architecture).\(key)"]
+        }
+        func maximum(_ regular: String, _ sliding: String) -> Int? {
+            [value(regular), value(sliding)].compactMap { $0 }.max()
+        }
+        return ModelMemoryMetadata(
+            architecture: architecture,
+            contextLength: value("context_length"),
+            blockCount: value("block_count"),
+            attentionHeadCount: value("attention.head_count"),
+            keyValueHeadCount: value("attention.head_count_kv"),
+            embeddingLength: value("embedding_length"),
+            keyHeadDimension: maximum("attention.key_length", "attention.key_length_swa"),
+            valueHeadDimension: maximum("attention.value_length", "attention.value_length_swa"),
+            supportsTextGeneration: modelType == "adapter" ? false : nil,
+            toolSupport: modelType == "adapter" ? .unsupported : (templateDeclaresTools ? .declared : .unknown)
+        )
+    }
+
+    private mutating func positiveIntegerOrMaximum(_ type: ValueType) -> Int? {
+        if type != .array {
+            return nonnegativeInteger(type)
+        }
+        guard let elementType = valueType(),
+              let count = read(UInt64.self), (1...512).contains(count) else { return nil }
+        var maximum = 0
+        for _ in 0..<count {
+            guard let value = nonnegativeInteger(elementType) else { return nil }
+            maximum = max(maximum, value)
+        }
+        return maximum
+    }
+
+    private mutating func nonnegativeInteger(_ type: ValueType) -> Int? {
+        let value: Int? = switch type {
+        case .uint8: read(UInt8.self).flatMap(Int.init(exactly:))
+        case .uint16: read(UInt16.self).flatMap(Int.init(exactly:))
+        case .uint32: read(UInt32.self).flatMap(Int.init(exactly:))
+        case .uint64: read(UInt64.self).flatMap(Int.init(exactly:))
+        case .int8: read(Int8.self).flatMap(Int.init(exactly:))
+        case .int16: read(Int16.self).flatMap(Int.init(exactly:))
+        case .int32: read(Int32.self).flatMap(Int.init(exactly:))
+        case .int64: read(Int64.self).flatMap(Int.init(exactly:))
+        default: nil
+        }
+        guard let value, value >= 0 else { return nil }
+        return value
+    }
+
+    private mutating func skip(_ type: ValueType, depth: Int = 0) -> Bool {
+        if let size = type.byteWidth { return advance(size) }
+        if type == .string {
+            guard let length = read(UInt64.self).flatMap(Int.init(exactly:)) else { return false }
+            return advance(length)
+        }
+        guard depth < 4, let elementType = valueType(), let count = read(UInt64.self) else { return false }
+        if let size = elementType.byteWidth {
+            guard count <= UInt64((data.count - offset) / size) else { return false }
+            return advance(Int(count) * size)
+        }
+        guard count <= UInt64((data.count - offset) / 8) else { return false }
+        for _ in 0..<count {
+            if !skip(elementType, depth: depth + 1) { return false }
+        }
+        return true
+    }
+
+    private mutating func valueType() -> ValueType? {
+        read(UInt32.self).flatMap(ValueType.init(rawValue:))
+    }
+
+    private mutating func string(limit: Int) -> String? {
+        guard let length = read(UInt64.self).flatMap(Int.init(exactly:)), length <= limit else { return nil }
+        let start = offset
+        guard advance(length) else { return nil }
+        let range = (data.startIndex + start)..<(data.startIndex + offset)
+        return String(bytes: data[range], encoding: .utf8)
+    }
+
+    private mutating func read<T: FixedWidthInteger>(_ type: T.Type) -> T? {
+        let start = offset
+        guard advance(MemoryLayout<T>.size) else { return nil }
+        let value = data.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: start, as: type) }
+        return bigEndian ? T(bigEndian: value) : T(littleEndian: value)
+    }
+
+    @discardableResult
+    private mutating func advance(_ length: Int) -> Bool {
+        guard length >= 0, length <= data.count - offset else { return false }
+        offset += length
+        return true
+    }
+}
