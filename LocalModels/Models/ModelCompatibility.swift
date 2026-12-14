@@ -109,6 +109,17 @@ struct DeviceMemoryProfile: Sendable {
 }
 
 struct ModelMemoryMetadata: Equatable, Sendable {
+    struct SlidingWindowAttention: Equatable, Sendable {
+        let windowSize: Int
+        let sharedLayerCount: Int
+        let slidingLayers: [Bool]
+        let keyValueHeads: [Int]
+        let keyDimension: Int
+        let valueDimension: Int
+        let slidingKeyDimension: Int
+        let slidingValueDimension: Int
+    }
+
     var architecture: String? = nil
     var contextLength: Int? = nil
     var blockCount: Int? = nil
@@ -117,6 +128,7 @@ struct ModelMemoryMetadata: Equatable, Sendable {
     var embeddingLength: Int? = nil
     var keyHeadDimension: Int? = nil
     var valueHeadDimension: Int? = nil
+    var slidingWindowAttention: SlidingWindowAttention? = nil
     var supportsTextGeneration: Bool? = nil
     var toolSupport: HubToolSupport = .unknown
 }
@@ -130,8 +142,6 @@ enum ModelCompatibilityStatus: Equatable, Sendable {
 }
 
 struct ModelCompatibility: Equatable, Sendable {
-    static let contextWindowLimit = 4096
-
     let estimatedBytes: Int64?
     let status: ModelCompatibilityStatus
 
@@ -152,14 +162,22 @@ struct ModelCompatibility: Equatable, Sendable {
         }
         guard let fileBytes, fileBytes > 0 else { return Self(estimatedBytes: nil, status: .unknown) }
 
-        let cacheBytes = metadata.flatMap(estimatedKVBytes) ?? fallbackKVBytes(fileBytes: fileBytes)
+        let cacheBytes = metadata.flatMap(estimatedKVBytes)
         // The GGUF size approximates resident weights. Keep room for scratch buffers,
         // backend setup and extra copies made during loading.
         let runtimeBytes = device.isSimulator
             ? max(256 * mebibyte, fileBytes / 10)
             : max(384 * mebibyte, fileBytes / 8)
-        let estimate = saturatingAdd(saturatingAdd(fileBytes, cacheBytes), runtimeBytes)
-        return Self(estimatedBytes: estimate, status: availability(for: estimate, device: device))
+        let weightsAndCache = saturatingAdd(fileBytes, cacheBytes ?? fallbackKVBytes(fileBytes: fileBytes))
+        let estimate = saturatingAdd(weightsAndCache, runtimeBytes)
+        let status: ModelCompatibilityStatus
+        if cacheBytes != nil {
+            status = availability(for: estimate, device: device)
+        } else {
+            // File size alone cannot determine whether the full model context will fit.
+            status = availability(for: fileBytes, device: device) == .insufficient ? .insufficient : .unknown
+        }
+        return Self(estimatedBytes: estimate, status: status)
     }
 
     static func formatBytes(_ bytes: Int64, locale: Locale = .current) -> String {
@@ -195,8 +213,15 @@ struct ModelCompatibility: Equatable, Sendable {
     }
 
     private static func estimatedKVBytes(_ metadata: ModelMemoryMetadata) -> Int64? {
-        guard let blocks = metadata.blockCount, (1...1_024).contains(blocks),
-              let heads = metadata.keyValueHeadCount ?? metadata.attentionHeadCount,
+        guard let context = metadata.contextLength, context > 0,
+              let blocks = metadata.blockCount, (1...1_024).contains(blocks) else { return nil }
+        let contextCells = paddedCacheCells(Int64(context))
+        if metadata.architecture?.lowercased() == "gemma4" {
+            guard let attention = metadata.slidingWindowAttention else { return nil }
+            return slidingWindowKVBytes(attention, blocks: blocks, context: context, contextCells: contextCells)
+        }
+
+        guard let heads = metadata.keyValueHeadCount ?? metadata.attentionHeadCount,
               (1...1_024).contains(heads) else { return nil }
 
         let derivedDimension: Int?
@@ -211,11 +236,44 @@ struct ModelCompatibility: Equatable, Sendable {
               let value = metadata.valueHeadDimension ?? derivedDimension ?? metadata.keyHeadDimension,
               (1...4_096).contains(key), (1...4_096).contains(value) else { return nil }
 
-        let trainedContext = metadata.contextLength.flatMap { $0 > 0 ? $0 : nil } ?? contextWindowLimit
-        let context = min(contextWindowLimit, trainedContext)
-        let paddedContext = (context + 255) / 256 * 256
-        // llama.cpp uses 16-bit keys and values and pads the text context to 256.
-        return Int64(paddedContext) * Int64(blocks) * Int64(heads) * Int64(key + value) * 2
+        let cacheBytesPerCell = Int64(blocks) * Int64(heads) * Int64(key + value) * 2
+        return saturatingMultiply(contextCells, cacheBytesPerCell)
+    }
+
+    private static func slidingWindowKVBytes(
+        _ attention: ModelMemoryMetadata.SlidingWindowAttention, blocks: Int, context: Int, contextCells: Int64
+    ) -> Int64? {
+        guard attention.windowSize > 0, attention.sharedLayerCount >= 0, attention.sharedLayerCount <= blocks - 2,
+              attention.slidingLayers.count == blocks, attention.keyValueHeads.count == blocks,
+              attention.slidingLayers.contains(true),
+              attention.keyValueHeads.allSatisfy({ (1...1_024).contains($0) }),
+              [attention.keyDimension, attention.valueDimension, attention.slidingKeyDimension, attention.slidingValueDimension]
+                  .allSatisfy({ (1...4_096).contains($0) }) else { return nil }
+
+        // The app uses one sequence, a microbatch of up to 128, and compact SWA.
+        let batchSize = Int64(min(context, 128))
+        let slidingWindowWithBatch = saturatingAdd(Int64(attention.windowSize), batchSize)
+        let slidingCells = paddedCacheCells(min(contextCells, slidingWindowWithBatch))
+        let layerValues = zip(attention.slidingLayers, attention.keyValueHeads).map { isSliding, heads in
+            Int64((isSliding ? attention.slidingValueDimension : attention.valueDimension) * heads)
+        }
+        // Without flash attention, llama.cpp may allocate each layer's value buffer at the maximum width.
+        let valueWidth = layerValues.max() ?? 0
+        var estimate: Int64 = 0
+        for layer in 0..<(blocks - attention.sharedLayerCount) {
+            let isSliding = attention.slidingLayers[layer]
+            let keyDimension = isSliding ? attention.slidingKeyDimension : attention.keyDimension
+            let keyWidth = Int64(keyDimension * attention.keyValueHeads[layer])
+            let cells = isSliding ? slidingCells : contextCells
+            let bytes = saturatingMultiply(cells, (keyWidth + valueWidth) * 2)
+            estimate = saturatingAdd(estimate, bytes)
+        }
+        return estimate
+    }
+
+    private static func paddedCacheCells(_ count: Int64) -> Int64 {
+        let remainder = count % 256
+        return remainder == 0 ? count : saturatingAdd(count, 256 - remainder)
     }
 
     private static func fallbackKVBytes(fileBytes: Int64) -> Int64 {
@@ -225,5 +283,10 @@ struct ModelCompatibility: Equatable, Sendable {
     private static func saturatingAdd(_ lhs: Int64, _ rhs: Int64) -> Int64 {
         let (sum, overflow) = lhs.addingReportingOverflow(rhs)
         return overflow ? .max : sum
+    }
+
+    private static func saturatingMultiply(_ lhs: Int64, _ rhs: Int64) -> Int64 {
+        let (product, overflow) = lhs.multipliedReportingOverflow(by: rhs)
+        return overflow ? .max : product
     }
 }

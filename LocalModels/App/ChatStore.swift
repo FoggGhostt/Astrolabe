@@ -12,11 +12,20 @@ struct ChatMessage: Codable, Equatable, Identifiable {
     var text: String
     var reasoning: String?
     var reachedContextLimit: Bool?
+    private let storedAttachments: [ChatAttachment]?
 
-    init(_ role: Role, text: String) {
+    var attachments: [ChatAttachment] { storedAttachments ?? [] }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, role, text, reasoning, reachedContextLimit
+        case storedAttachments = "attachments"
+    }
+
+    init(_ role: Role, text: String, attachments: [ChatAttachment] = []) {
         self.id = UUID()
         self.role = role
         self.text = text
+        storedAttachments = attachments.isEmpty ? nil : attachments
     }
 }
 
@@ -26,7 +35,8 @@ struct ChatSession: Codable, Identifiable {
     var updatedAt: Date
 
     var title: String {
-        let prompt = messages.first(where: { $0.role == .user })?.text ?? ""
+        guard let message = messages.first(where: { $0.role == .user }) else { return "Новый чат" }
+        let prompt = message.text.isEmpty ? message.attachments.first?.name ?? "" : message.text
         let singleLine = prompt.split(whereSeparator: \.isWhitespace).joined(separator: " ")
         return singleLine.isEmpty ? "Новый чат" : String(singleLine.prefix(80))
     }
@@ -75,19 +85,35 @@ final class ChatStore: ObservableObject {
         }
     }
 
-    func send(_ text: String, using model: InstalledModel) {
+    @discardableResult
+    func send(_ text: String, attachments: [ChatAttachment] = [], using model: InstalledModel?) -> Bool {
         let prompt = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !prompt.isEmpty, !isGenerating else { return }
-        let modelURL = ModelLibrary.fileURL(for: model)
-        guard FileManager.default.isReadableFile(atPath: modelURL.path) else {
-            errorMessage = "Файл модели недоступен. Загрузите модель заново."
-            return
+        guard !isGenerating, !prompt.isEmpty || !attachments.isEmpty,
+              prompt.isEmpty || model != nil else { return false }
+
+        let hasReadableAttachment = attachments.contains { $0.extractedText?.isEmpty == false }
+        let modelURL: URL?
+        if let model, !prompt.isEmpty || hasReadableAttachment {
+            let url = ModelLibrary.fileURL(for: model)
+            guard FileManager.default.isReadableFile(atPath: url.path) else {
+                errorMessage = "Файл модели недоступен. Загрузите модель заново."
+                return false
+            }
+            modelURL = url
+        } else {
+            modelURL = nil
         }
 
         errorMessage = nil
-        messages.append(ChatMessage(.user, text: prompt))
-        saveCurrent()
-        let input = modelInput()
+        let message = ChatMessage(.user, text: prompt, attachments: attachments)
+        messages.append(message)
+        guard saveCurrent() else {
+            messages.removeLast()
+            return false
+        }
+        guard let modelURL else { return true }
+
+        let input = modelInput(summarizeAttachmentIn: prompt.isEmpty ? message.id : nil)
         let reply = ChatMessage(.assistant, text: "")
         messages.append(reply)
 
@@ -110,6 +136,7 @@ final class ChatStore: ObservableObject {
                 finish(reply.id, errorMessage: error.localizedDescription)
             }
         }
+        return true
     }
 
     func stop() {
@@ -134,23 +161,43 @@ final class ChatStore: ObservableObject {
     }
 
     func deleteChat(_ id: UUID) {
+        if current.id == id { stop() }
+        guard let removed = history.first(where: { $0.id == id }) else { return }
+        let remaining = history.filter { $0.id != id }
+        guard writeHistory(remaining) else { return }
+
         if current.id == id {
             newChat()
         }
-        history.removeAll { $0.id == id }
-        writeHistory()
+        history = remaining
+
+        let removedAttachments = removed.messages.flatMap(\.attachments)
+        if !removedAttachments.isEmpty {
+            let usedIDs = Set(remaining.flatMap { $0.messages.flatMap(\.attachments).map(\.id) })
+            let orphaned = removedAttachments.filter { !usedIDs.contains($0.id) }
+            Task { await ChatAttachmentLibrary.remove(orphaned) }
+        }
     }
 
-    private func modelInput() -> [LlamaMessage] {
-        var turns: [ChatMessage] = []
-        for message in messages where message.text.contains(where: { !$0.isWhitespace }) {
-            if let last = turns.indices.last, turns[last].role == message.role {
-                turns[last].text += "\n\n" + message.text
+    private func modelInput(summarizeAttachmentIn attachmentMessageID: UUID?) -> [LlamaMessage] {
+        var turns: [LlamaMessage] = []
+        for message in messages {
+            let text = attachmentMessageID == message.id
+                ? "Кратко опиши содержимое вложений, текст которых доступен."
+                : message.text
+            let attachments = message.attachments.map {
+                LlamaMessage.Attachment(name: $0.name, text: $0.extractedText)
+            }
+            guard !attachments.isEmpty || text.contains(where: { !$0.isWhitespace }) else { continue }
+            let role = message.role.rawValue
+            if let previous = turns.last, previous.role == role {
+                let content = [previous.content, text].filter { !$0.isEmpty }.joined(separator: "\n\n")
+                turns[turns.count - 1] = LlamaMessage(role: role, content: content, attachments: previous.attachments + attachments)
             } else {
-                turns.append(message)
+                turns.append(LlamaMessage(role: role, content: text, attachments: attachments))
             }
         }
-        return turns.map { LlamaMessage(role: $0.role.rawValue, content: $0.text) }
+        return turns
     }
 
     private func buffer(_ delta: LlamaDelta, for id: UUID) {
@@ -224,24 +271,31 @@ final class ChatStore: ObservableObject {
         }
     }
 
-    private func saveCurrent() {
-        current.messages = messages
-        current.updatedAt = .now
-        history.removeAll { $0.id == current.id }
-        history.insert(current, at: 0)
-        writeHistory()
+    @discardableResult
+    private func saveCurrent() -> Bool {
+        var updated = current
+        updated.messages = messages
+        updated.updatedAt = .now
+        var sessions = history.filter { $0.id != updated.id }
+        sessions.insert(updated, at: 0)
+        guard writeHistory(sessions) else { return false }
+        current = updated
+        history = sessions
+        return true
     }
 
-    private func writeHistory() {
+    private func writeHistory(_ sessions: [ChatSession]) -> Bool {
         do {
-            let data = try JSONEncoder().encode(history)
+            let data = try JSONEncoder().encode(sessions)
             try FileManager.default.createDirectory(
                 at: historyURL.deletingLastPathComponent(),
                 withIntermediateDirectories: true
             )
             try data.write(to: historyURL, options: .atomic)
+            return true
         } catch {
             errorMessage = "Не удалось сохранить историю чатов."
+            return false
         }
     }
 }

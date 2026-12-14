@@ -68,7 +68,11 @@ private struct GGUFHeaderReader {
     private static let numericFields: Set<String> = [
         "context_length", "block_count", "embedding_length", "attention.head_count",
         "attention.head_count_kv", "attention.key_length", "attention.key_length_swa",
-        "attention.value_length", "attention.value_length_swa"
+        "attention.value_length", "attention.value_length_swa", "attention.shared_kv_layers",
+        "attention.sliding_window", "attention.sliding_window_pattern"
+    ]
+    private static let gemmaLayerFields: Set<String> = [
+        "gemma4.attention.head_count_kv", "gemma4.attention.sliding_window_pattern"
     ]
     private static let chatTemplateKey = "tokenizer.chat_template"
 
@@ -92,6 +96,7 @@ private struct GGUFHeaderReader {
         var templateDeclaresTools = false
         var remainingTemplateBytes = 256 * 1_024
         var values: [String: Int] = [:]
+        var gemmaLayerValues: [String: [Int]] = [:]
         for _ in 0..<min(count, 4096) {
             guard let key = string(limit: 512), let type = valueType() else { break }
             if type == .string, key == "general.architecture" || key == "general.type" {
@@ -111,8 +116,9 @@ private struct GGUFHeaderReader {
             } else if let dot = key.firstIndex(of: "."),
                       Self.numericFields.contains(String(key[key.index(after: dot)...])) {
                 let start = offset
-                if let number = positiveIntegerOrMaximum(type) {
-                    values[key] = number
+                if let numbers = numericValue(type, keepArray: Self.gemmaLayerFields.contains(key)) {
+                    values[key] = numbers.maximum
+                    gemmaLayerValues[key] = numbers.elements
                 } else {
                     offset = start
                     if !skip(type) { break }
@@ -139,23 +145,49 @@ private struct GGUFHeaderReader {
             embeddingLength: value("embedding_length"),
             keyHeadDimension: maximum("attention.key_length", "attention.key_length_swa"),
             valueHeadDimension: maximum("attention.value_length", "attention.value_length_swa"),
+            slidingWindowAttention: architecture == "gemma4" ? Self.gemmaAttention(values: values, perLayer: gemmaLayerValues) : nil,
             supportsTextGeneration: modelType == "adapter" ? false : nil,
             toolSupport: modelType == "adapter" ? .unsupported : (templateDeclaresTools ? .declared : .unknown)
         )
     }
 
-    private mutating func positiveIntegerOrMaximum(_ type: ValueType) -> Int? {
+    private static func gemmaAttention(
+        values: [String: Int], perLayer: [String: [Int]]
+    ) -> ModelMemoryMetadata.SlidingWindowAttention? {
+        guard let window = values["gemma4.attention.sliding_window"],
+              let blocks = values["gemma4.block_count"], (1...512).contains(blocks),
+              let pattern = perLayer["gemma4.attention.sliding_window_pattern"], pattern.count == blocks,
+              pattern.allSatisfy({ $0 == 0 || $0 == 1 }),
+              let headCount = values["gemma4.attention.head_count_kv"],
+              let key = values["gemma4.attention.key_length"], let value = values["gemma4.attention.value_length"],
+              let slidingKey = values["gemma4.attention.key_length_swa"], let slidingValue = values["gemma4.attention.value_length_swa"]
+        else { return nil }
+        return ModelMemoryMetadata.SlidingWindowAttention(
+            windowSize: window,
+            sharedLayerCount: values["gemma4.attention.shared_kv_layers"] ?? 0,
+            slidingLayers: pattern.map { $0 == 1 },
+            keyValueHeads: perLayer["gemma4.attention.head_count_kv"] ?? Array(repeating: headCount, count: blocks),
+            keyDimension: key,
+            valueDimension: value,
+            slidingKeyDimension: slidingKey,
+            slidingValueDimension: slidingValue
+        )
+    }
+
+    private mutating func numericValue(_ type: ValueType, keepArray: Bool) -> (maximum: Int, elements: [Int]?)? {
         if type != .array {
-            return nonnegativeInteger(type)
+            return nonnegativeInteger(type).map { ($0, nil) }
         }
         guard let elementType = valueType(),
               let count = read(UInt64.self), (1...512).contains(count) else { return nil }
         var maximum = 0
+        var elements: [Int] = []
         for _ in 0..<count {
             guard let value = nonnegativeInteger(elementType) else { return nil }
             maximum = max(maximum, value)
+            if keepArray { elements.append(value) }
         }
-        return maximum
+        return (maximum, keepArray ? elements : nil)
     }
 
     private mutating func nonnegativeInteger(_ type: ValueType) -> Int? {
@@ -168,6 +200,7 @@ private struct GGUFHeaderReader {
         case .int16: read(Int16.self).flatMap(Int.init(exactly:))
         case .int32: read(Int32.self).flatMap(Int.init(exactly:))
         case .int64: read(Int64.self).flatMap(Int.init(exactly:))
+        case .bool: read(UInt8.self).flatMap { $0 <= 1 ? Int($0) : nil }
         default: nil
         }
         guard let value, value >= 0 else { return nil }

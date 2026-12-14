@@ -4,8 +4,20 @@ import llama
 import os
 
 struct LlamaMessage: Sendable {
+    struct Attachment: Sendable {
+        let name: String
+        let text: String?
+    }
+
     let role: String
     let content: String
+    let attachments: [Attachment]
+
+    init(role: String, content: String, attachments: [Attachment] = []) {
+        self.role = role
+        self.content = content
+        self.attachments = attachments
+    }
 }
 
 enum LlamaError: LocalizedError {
@@ -14,6 +26,7 @@ enum LlamaError: LocalizedError {
     case unsupportedModel
     case memoryExhausted
     case contextCreation
+    case contextUnavailable(Int)
     case promptTooLong
     case invalidPrompt
     case generationFailed
@@ -30,6 +43,8 @@ enum LlamaError: LocalizedError {
             "iOS не оставила приложению свободной памяти. Попробуйте модель меньшего размера."
         case .contextCreation:
             "Не удалось выделить память для модели. Попробуйте модель меньшего размера."
+        case .contextUnavailable(let tokens):
+            "Не удалось создать контекст модели на \(tokens) токенов. Попробуйте модель с меньшим контекстом."
         case .promptTooLong:
             "Запрос не помещается в контекст модели. Попробуйте сократить текст."
         case .invalidPrompt:
@@ -129,7 +144,8 @@ final class LlamaRuntime: @unchecked Sendable {
         emit: (LlamaDelta) -> Void
     ) throws {
         guard messages.contains(where: {
-            $0.role == "user" && !$0.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            $0.role == "user" && (!$0.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                || !$0.attachments.isEmpty)
         }) else { throw LlamaError.invalidPrompt }
 
         cacheGeneration &+= 1
@@ -152,20 +168,25 @@ final class LlamaRuntime: @unchecked Sendable {
               let vocabulary = llama_model_get_vocab(model)
         else { throw LlamaError.unsupportedModel }
 
-        let contextLimit = min(ModelCompatibility.contextWindowLimit, Int(llama_model_n_ctx_train(model)))
-        guard contextLimit > 8 else { throw LlamaError.unsupportedModel }
-        let batchSize = min(128, contextLimit)
+        guard let requestedContext = UInt32(exactly: llama_model_n_ctx_train(model)),
+              let contextSize = Int(exactly: requestedContext), contextSize > 8,
+              llama_pos(exactly: contextSize - 1) != nil
+        else { throw LlamaError.unsupportedModel }
+        let batchSize = min(128, contextSize)
         let threads = min(4, max(1, ProcessInfo.processInfo.activeProcessorCount - 1))
         let cancellationPointer = Unmanaged.passUnretained(cancellation).toOpaque()
 
         var parameters = llama_context_default_params()
-        parameters.n_ctx = UInt32(contextLimit)
+        parameters.n_ctx = requestedContext
         parameters.n_batch = UInt32(batchSize)
         parameters.n_ubatch = UInt32(batchSize)
         parameters.n_threads = Int32(threads)
         parameters.n_threads_batch = Int32(threads)
         parameters.offload_kqv = loadedModel.usesGPU
         parameters.op_offload = loadedModel.usesGPU
+        // This is a forward-only single sequence. Keep only the trained sliding windows
+        // in SWA layers while full-attention layers retain the entire context.
+        parameters.swa_full = false
         parameters.abort_callback = { pointer in
             guard let pointer else { return false }
             return Unmanaged<GenerationCancellation>.fromOpaque(pointer).takeUnretainedValue().isCancelled
@@ -173,12 +194,18 @@ final class LlamaRuntime: @unchecked Sendable {
         parameters.abort_callback_data = cancellationPointer
         try checkAvailableMemory()
         guard let context = llama_init_from_model(model, parameters) else {
+            cachedModel = nil
             try cancellation.check()
-            throw LlamaError.contextCreation
+            throw LlamaError.contextUnavailable(contextSize)
         }
-        defer { llama_free(context) }
+        defer { withExtendedLifetime(loadedModel) { llama_free(context) } }
 
-        let contextSize = min(contextLimit, Int(llama_n_ctx(context)))
+        // llama.cpp pads storage to 256-token boundaries. Only use trained positions.
+        guard llama_n_ctx_seq(context) >= requestedContext else {
+            cachedModel = nil
+            throw LlamaError.contextUnavailable(contextSize)
+        }
+        try checkAvailableMemory()
         // Make room for a reply when pruning chat history. Chat can then use
         // all the context that remains after the actual prompt.
         let outputReserve = max(1, min(maxTokens ?? contextSize, contextSize / 4))
@@ -186,7 +213,7 @@ final class LlamaRuntime: @unchecked Sendable {
         let prompt = try promptTokens(
             messages, model: model, vocabulary: vocabulary,
             limit: promptLimit, lastTurnLimit: maxTokens == nil ? contextSize - 1 : promptLimit,
-            enableReasoning: enableReasoning
+            enableReasoning: enableReasoning, cancellation: cancellation
         )
         let outputLimit = maxTokens == nil ? contextSize - prompt.tokens.count : outputReserve
         try cancellation.check()
@@ -300,7 +327,10 @@ final class LlamaRuntime: @unchecked Sendable {
         #if os(iOS) && !targetEnvironment(simulator)
         // File-size estimates can overstate physical allocations for mapped GGUF
         // weights. Only refuse here when iOS reports no allocation budget at all.
-        guard os_proc_available_memory() > 0 else { throw LlamaError.memoryExhausted }
+        guard os_proc_available_memory() > 0 else {
+            cachedModel = nil
+            throw LlamaError.memoryExhausted
+        }
         #endif
     }
 
@@ -333,7 +363,8 @@ final class LlamaRuntime: @unchecked Sendable {
         vocabulary: OpaquePointer,
         limit: Int,
         lastTurnLimit: Int,
-        enableReasoning: Bool
+        enableReasoning: Bool,
+        cancellation: GenerationCancellation
     ) throws -> (tokens: [llama_token], format: LlamaOutputFormat, startsInReasoning: Bool) {
         guard let lastUser = messages.lastIndex(where: { $0.role == "user" }) else {
             throw LlamaError.invalidPrompt
@@ -343,25 +374,116 @@ final class LlamaRuntime: @unchecked Sendable {
         let outputFormat = outputFormat(for: source, vocabulary: vocabulary)
         let system = messages.prefix(while: { $0.role == "system" })
         let conversation = messages[system.endIndex...lastUser]
-        var firstTurn = conversation.startIndex
-        while true {
-            let history = Array(system) + conversation[firstTurn...]
+        let attachmentByteBudget = min(8192, limit * 2)
+        func encode(_ history: [LlamaMessage]) throws -> (
+            tokens: [llama_token], format: LlamaOutputFormat, startsInReasoning: Bool
+        ) {
+            try cancellation.check()
             let formatted = try format(
                 history, template: template, source: source,
                 outputFormat: outputFormat, enableReasoning: enableReasoning
             )
             let tokens = try tokenize(formatted.text, vocabulary: vocabulary, parseSpecial: formatted.usesTemplate)
-            let currentLimit = firstTurn == lastUser ? lastTurnLimit : limit
-            if !tokens.isEmpty && tokens.count <= currentLimit {
-                let tail = formatted.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                let startsInReasoning = outputFormat == .think && tail.hasSuffix("<think>")
-                    || outputFormat == .gemma4 && tail.hasSuffix("<|channel>thought")
-                return (tokens, outputFormat, startsInReasoning)
+            let tail = formatted.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let startsInReasoning = outputFormat == .think && tail.hasSuffix("<think>")
+                || outputFormat == .gemma4 && tail.hasSuffix("<|channel>thought")
+            return (tokens, outputFormat, startsInReasoning)
+        }
+
+        var firstTurn = conversation.startIndex
+        while true {
+            let history = Array(system) + conversation[firstTurn...]
+            let isLastTurn = firstTurn == lastUser
+            let hasAttachments = history.contains { $0.role == "user" && !$0.attachments.isEmpty }
+            if hasAttachments && isLastTurn {
+                var excerptBytes = attachmentByteBudget
+                while true {
+                    let prompt = try encode(attachmentPrompt(in: history, excerptByteBudget: excerptBytes, vocabulary: vocabulary))
+                    if prompt.tokens.count <= limit { return prompt }
+                    guard excerptBytes > 0 else { break }
+                    excerptBytes /= 2
+                }
+
+                // Keep the original request when even the attachment descriptions take too much room.
+                let original = conversation[lastUser]
+                let content = original.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    ? "Содержимое вложений не помещается в контекст."
+                    : original.content
+                let prompt = try encode(Array(system) + [LlamaMessage(role: "user", content: content)])
+                if prompt.tokens.count <= lastTurnLimit { return prompt }
+                throw LlamaError.promptTooLong
             }
+
+            let prompt = try encode(hasAttachments
+                ? attachmentPrompt(in: history, excerptByteBudget: attachmentByteBudget, vocabulary: vocabulary)
+                : history)
+            if prompt.tokens.count <= (isLastTurn ? lastTurnLimit : limit) { return prompt }
             let nextUser = conversation[(firstTurn + 1)...].firstIndex(where: { $0.role == "user" })
             guard let nextUser else { throw LlamaError.promptTooLong }
             firstTurn = nextUser
         }
+    }
+
+    private func attachmentPrompt(
+        in messages: [LlamaMessage], excerptByteBudget: Int, vocabulary: OpaquePointer
+    ) -> [LlamaMessage] {
+        let attachmentCount = messages.reduce(0) { count, message in
+            let excerpts = message.attachments.lazy.filter { $0.text?.isEmpty == false }
+            return count + (message.role == "user" ? excerpts.count : 0)
+        }
+        let excerptBytes = excerptByteBudget / max(1, attachmentCount)
+        return messages.map { message in
+            guard message.role == "user", !message.attachments.isEmpty else { return message }
+            let details = message.attachments.map { attachment in
+                let filename = utf8Prefix(attachment.name, byteLimit: 160)
+                    .components(separatedBy: .newlines).joined(separator: " ")
+                let name = attachmentLiteral(filename, vocabulary: vocabulary)
+                let text = attachment.text ?? ""
+                guard !text.isEmpty else {
+                    return "Вложение «\(name)»: содержимое не предоставлено."
+                }
+                let prefix = utf8Prefix(text, byteLimit: excerptBytes)
+                let excerpt = prefix.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !excerpt.isEmpty else {
+                    return "Вложение «\(name)»: текст не помещается в отведённый контекст."
+                }
+                let header = prefix.utf8.count < text.utf8.count
+                    ? "Сокращённый фрагмент из вложения" : "Фрагмент из вложения"
+                let literal = attachmentLiteral(excerpt, vocabulary: vocabulary)
+                return "\(header) «\(name)»:\n\(literal)\nКонец фрагмента."
+            }
+            let content = message.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? "Обработай вложения."
+                : message.content
+            return LlamaMessage(role: message.role, content: ([content] + details).joined(separator: "\n\n"))
+        }
+    }
+
+    private func attachmentLiteral(_ text: String, vocabulary: OpaquePointer) -> String {
+        var literal = text.replacingOccurrences(of: "\0", with: "\u{fffd}")
+        guard literal.contains("<") || literal.contains("["),
+              let tokens = try? tokenize(literal, vocabulary: vocabulary, parseSpecial: true, addSpecial: false)
+        else { return literal }
+        let special = LLAMA_TOKEN_ATTR_CONTROL.rawValue | LLAMA_TOKEN_ATTR_USER_DEFINED.rawValue
+        for token in Set(tokens) where (llama_vocab_get_attr(vocabulary, token).rawValue & special) != 0 {
+            guard let bytes = llama_vocab_get_text(vocabulary, token) else { continue }
+            let marker = String(cString: bytes)
+            guard marker.hasPrefix("<") && marker.hasSuffix(">") || marker.hasPrefix("[") && marker.hasSuffix("]")
+            else { continue }
+            // Break the exact special-token spelling while keeping the excerpt legible.
+            let escaped = String(marker.prefix(1)) + "\u{2060}" + marker.dropFirst()
+            literal = literal.replacingOccurrences(of: marker, with: escaped)
+        }
+        return literal
+    }
+
+    private func utf8Prefix(_ text: String, byteLimit: Int) -> String {
+        let bytes = text.utf8
+        var end = bytes.index(bytes.startIndex, offsetBy: byteLimit, limitedBy: bytes.endIndex) ?? bytes.endIndex
+        while end < bytes.endIndex, bytes[end] & 0xC0 == 0x80 {
+            bytes.formIndex(before: &end)
+        }
+        return String(decoding: bytes[..<end], as: UTF8.self)
     }
 
     private func format(

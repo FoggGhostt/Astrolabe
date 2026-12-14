@@ -1,0 +1,312 @@
+import Foundation
+import ImageIO
+import PDFKit
+import UniformTypeIdentifiers
+import Vision
+
+struct ChatAttachment: Codable, Equatable, Identifiable, Sendable {
+    enum Kind: String, Codable, Sendable {
+        case document
+        case image
+        case video
+        case audio
+    }
+
+    let id: UUID
+    let name: String
+    let kind: Kind
+    let byteCount: Int64
+    let extractedText: String?
+    let wasTextTruncated: Bool?
+    fileprivate let fileExtension: String
+
+    var fileURL: URL { ChatAttachmentLibrary.fileURL(for: id, fileExtension: fileExtension) }
+}
+
+actor ChatAttachmentLibrary {
+    private static let shared = ChatAttachmentLibrary()
+    private static let root = URL.applicationSupportDirectory
+        .appending(path: "KonturChatAttachments", directoryHint: .isDirectory)
+    private static let maximumTextFileBytes = 64 * 1024
+    private static let maximumPDFBytes: Int64 = 64 * 1024 * 1024
+    private static let maximumPDFPages = 24
+    private static let plainTextExtensions: Set<String> = ["csv", "json", "jsonl", "log", "markdown", "md", "tsv", "txt", "xml", "yaml", "yml"]
+
+    static func importFile(at url: URL) async throws -> ChatAttachment {
+        try await shared.copyFile(at: url)
+    }
+
+    static func importPhoto(jpegData: Data, name: String = "Фото.jpg") async throws -> ChatAttachment {
+        try await shared.savePhoto(jpegData, name: name)
+    }
+
+    static func remove(_ attachment: ChatAttachment) async {
+        await remove([attachment])
+    }
+
+    static func remove(_ attachments: [ChatAttachment]) async {
+        await shared.deleteFiles(for: attachments.map(\.id))
+    }
+
+    fileprivate static func fileURL(for id: UUID, fileExtension: String) -> URL {
+        let safeExtension = Self.safeExtension(fileExtension)
+        let filename = safeExtension.isEmpty ? "payload" : "payload.\(safeExtension)"
+        return directory(for: id).appending(path: filename, directoryHint: .notDirectory)
+    }
+
+    private static func directory(for id: UUID) -> URL {
+        root.appending(path: id.uuidString, directoryHint: .isDirectory)
+    }
+
+    private func copyFile(at url: URL) throws -> ChatAttachment {
+        guard url.isFileURL else { throw ImportError.unsupportedFile }
+        return try save { id in
+            try Self.withReadableFile(at: url) { source in
+                let values = try source.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .contentTypeKey])
+                guard values.isRegularFile == true, values.isSymbolicLink != true else {
+                    throw ImportError.unsupportedFile
+                }
+
+                let fileExtension = Self.safeExtension(url.pathExtension)
+                let filenameType = fileExtension.isEmpty ? nil : UTType(filenameExtension: fileExtension)
+                let types = [values.contentType, filenameType].compactMap { $0 }
+                let file = StoredFile(
+                    name: Self.displayName(url.lastPathComponent, fallback: "Вложение"),
+                    kind: types.lazy.compactMap(Self.mediaKind).first ?? .document,
+                    types: types,
+                    fileExtension: fileExtension.isEmpty ? (values.contentType?.preferredFilenameExtension ?? "") : fileExtension
+                )
+                try Task.checkCancellation()
+                try FileManager.default.copyItem(at: source, to: Self.fileURL(for: id, fileExtension: file.fileExtension))
+                return file
+            }
+        }
+    }
+
+    private func savePhoto(_ data: Data, name: String) throws -> ChatAttachment {
+        guard data.starts(with: [0xFF, 0xD8, 0xFF]) else { throw ImportError.invalidPhoto }
+        return try save { id in
+            let file = StoredFile(name: Self.displayName(name, fallback: "Фото.jpg"), kind: .image, types: [.jpeg], fileExtension: "jpg")
+            try data.write(to: Self.fileURL(for: id, fileExtension: file.fileExtension), options: .atomic)
+            return file
+        }
+    }
+
+    private func save(_ writeFile: (UUID) throws -> StoredFile) throws -> ChatAttachment {
+        try Task.checkCancellation()
+        let id = UUID()
+        let directory = Self.directory(for: id)
+        try FileManager.default.createDirectory(at: Self.root, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        do {
+            let file = try writeFile(id)
+            try Task.checkCancellation()
+            let url = Self.fileURL(for: id, fileExtension: file.fileExtension)
+            let byteCount = Int64(try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0)
+            let excerpt = try autoreleasepool { try Self.extractText(from: url, file: file, byteCount: byteCount) }
+            try Task.checkCancellation()
+            return ChatAttachment(
+                id: id,
+                name: file.name,
+                kind: file.kind,
+                byteCount: byteCount,
+                extractedText: excerpt?.content,
+                wasTextTruncated: excerpt?.wasTruncated == true ? true : nil,
+                fileExtension: file.fileExtension
+            )
+        } catch {
+            try? FileManager.default.removeItem(at: directory)
+            throw error
+        }
+    }
+
+    private func deleteFiles(for ids: [UUID]) {
+        for id in ids {
+            try? FileManager.default.removeItem(at: Self.directory(for: id))
+        }
+    }
+
+    private static func withReadableFile<T>(at url: URL, access: (URL) throws -> T) throws -> T {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+
+        var coordinationError: NSError?
+        var result: Result<T, Error>?
+        NSFileCoordinator().coordinate(readingItemAt: url, options: [], error: &coordinationError) { readableURL in
+            result = Result { try access(readableURL) }
+        }
+        if let coordinationError { throw coordinationError }
+        guard let result else { throw ImportError.unsupportedFile }
+        return try result.get()
+    }
+
+    private static func displayName(_ name: String, fallback: String) -> String {
+        let singleLine = name.components(separatedBy: .controlCharacters).joined(separator: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return singleLine.isEmpty ? fallback : singleLine
+    }
+
+    private static func safeExtension(_ value: String) -> String {
+        let extensionBytes = value.utf8
+        guard (1...24).contains(extensionBytes.count), extensionBytes.allSatisfy({
+            (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0)
+        }) else { return "" }
+        return value.lowercased()
+    }
+
+    private static func mediaKind(_ type: UTType) -> ChatAttachment.Kind? {
+        if type.conforms(to: .image) { return .image }
+        if type.conforms(to: .movie) || type.conforms(to: .video) { return .video }
+        if type.conforms(to: .audio) { return .audio }
+        return nil
+    }
+
+    private static func extractText(from url: URL, file: StoredFile, byteCount: Int64) throws -> TextExcerpt? {
+        switch file.kind {
+        case .image:
+            return try recognizeImageText(at: url)
+        case .document:
+            if file.types.contains(where: { $0.conforms(to: .pdf) }) {
+                guard byteCount <= maximumPDFBytes else { return nil }
+                return try readPDF(at: url)
+            }
+            if plainTextExtensions.contains(file.fileExtension)
+                || file.types.contains(where: { $0.conforms(to: .text) && !$0.conforms(to: .rtf) }) {
+                return readTextFile(at: url, byteCount: byteCount)
+            }
+            return nil
+        case .video, .audio:
+            return nil
+        }
+    }
+
+    private static func readTextFile(at url: URL, byteCount: Int64) -> TextExcerpt? {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        guard let data = try? handle.read(upToCount: maximumTextFileBytes) else { return nil }
+        let isPrefix = byteCount > data.count
+        let encoding: String.Encoding = data.starts(with: [0xFF, 0xFE]) || data.starts(with: [0xFE, 0xFF]) ? .utf16 : .utf8
+        var source = String(data: data, encoding: encoding)
+        if source == nil, isPrefix {
+            for trailingByteCount in 1...3 {
+                source = String(data: data.dropLast(trailingByteCount), encoding: encoding)
+                if source != nil { break }
+            }
+        }
+        guard var source, !source.utf8.contains(0) else { return nil }
+        if source.first == "\u{FEFF}" { source.removeFirst() }
+        var excerpt = TextExcerpt(wasTruncated: isPrefix)
+        excerpt.append(source)
+        return excerpt
+    }
+
+    private static func readPDF(at url: URL) throws -> TextExcerpt? {
+        guard let document = PDFDocument(url: url), !document.isLocked else { return nil }
+        var excerpt = TextExcerpt(wasTruncated: document.pageCount > maximumPDFPages)
+        for page in 0..<min(document.pageCount, maximumPDFPages) {
+            try Task.checkCancellation()
+            if let text = document.page(at: page)?.string {
+                excerpt.append(text, separatingWith: "\n\n")
+            }
+            if excerpt.isFull {
+                if page + 1 < document.pageCount { excerpt.wasTruncated = true }
+                break
+            }
+        }
+        return excerpt
+    }
+
+    private static func recognizeImageText(at url: URL) throws -> TextExcerpt? {
+        let sourceOptions = [kCGImageSourceShouldCache: false] as CFDictionary
+        let thumbnailOptions = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: 2_400
+        ] as CFDictionary
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions),
+              let image = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbnailOptions) else { return nil }
+        try Task.checkCancellation()
+
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = .accurate
+        request.automaticallyDetectsLanguage = true
+        do {
+            try VNImageRequestHandler(cgImage: image).perform([request])
+        } catch {
+            return nil
+        }
+
+        var excerpt = TextExcerpt()
+        let observations = request.results ?? []
+        for (index, observation) in observations.enumerated() {
+            if let text = observation.topCandidates(1).first?.string {
+                excerpt.append(text, separatingWith: "\n")
+            }
+            if excerpt.isFull {
+                if index + 1 < observations.count { excerpt.wasTruncated = true }
+                break
+            }
+        }
+        return excerpt
+    }
+
+    private struct StoredFile {
+        let name: String
+        let kind: ChatAttachment.Kind
+        let types: [UTType]
+        let fileExtension: String
+    }
+
+    private struct TextExcerpt {
+        private static let maximumBytes = 24 * 1024
+        private var text = ""
+        var wasTruncated: Bool
+
+        init(wasTruncated: Bool = false) {
+            self.wasTruncated = wasTruncated
+        }
+
+        var content: String? {
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
+
+        var isFull: Bool { Self.maximumBytes - text.utf8.count < 4 }
+
+        mutating func append(_ fragment: String, separatingWith separator: String = "") {
+            guard !fragment.isEmpty else { return }
+            let delimiter = text.isEmpty ? "" : separator
+            let available = Self.maximumBytes - text.utf8.count - delimiter.utf8.count
+            guard available > 0 else {
+                wasTruncated = true
+                return
+            }
+            let bytes = fragment.utf8.prefix(available + 1)
+            guard bytes.count > available else {
+                text += delimiter + fragment
+                return
+            }
+
+            wasTruncated = true
+            var boundary = bytes.index(before: bytes.endIndex)
+            while boundary > bytes.startIndex, bytes[boundary] & 0xC0 == 0x80 {
+                boundary = bytes.index(before: boundary)
+            }
+            if boundary > bytes.startIndex {
+                text += delimiter + String(decoding: bytes[..<boundary], as: UTF8.self)
+            }
+        }
+    }
+
+    private enum ImportError: LocalizedError {
+        case unsupportedFile
+        case invalidPhoto
+
+        var errorDescription: String? {
+            switch self {
+            case .unsupportedFile: "Не удалось открыть выбранный файл."
+            case .invalidPhoto: "Не удалось сохранить снимок камеры."
+            }
+        }
+    }
+}

@@ -1,3 +1,4 @@
+import QuickLook
 import SwiftUI
 import UIKit
 
@@ -5,8 +6,13 @@ struct KonturRootView: View {
     @ObservedObject var chat: ChatStore
     @ObservedObject var library: ModelLibrary
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.openURL) private var openURL
     @AppStorage("selectedModelID") private var selectedModelID = ""
+    @StateObject private var attachmentDraft = ChatAttachmentDraft()
     @State private var draft = ""
+    @State private var attachmentSource: ChatAttachmentSource?
+    @State private var attachmentPreview: URL?
+    @State private var cameraAccessDenied = false
     @State private var presentedSheet: Sheet?
     @State private var modelPickerOpen = false
     @State private var sheetAfterModelPicker: Sheet?
@@ -42,7 +48,8 @@ struct KonturRootView: View {
         .allowsHitTesting(!historyIsOpen)
         .accessibilityHidden(historyIsOpen)
         .gesture(ChatHistoryEdgeSwipe(
-            isEnabled: !historyIsOpen && !modelPickerOpen && presentedSheet == nil && chat.errorMessage == nil,
+            isEnabled: !historyIsOpen && !modelPickerOpen && presentedSheet == nil && chat.errorMessage == nil &&
+                attachmentSource == nil && attachmentPreview == nil && attachmentDraft.errorMessage == nil && !cameraAccessDenied,
             onSwipe: { setHistoryOpen(true) }
         ))
         .overlay {
@@ -52,6 +59,13 @@ struct KonturRootView: View {
         .background(KonturTheme.background.ignoresSafeArea())
         .preferredColorScheme(.dark)
         .tint(KonturTheme.accent)
+        .modifier(ChatAttachmentPicker(source: $attachmentSource, draft: attachmentDraft))
+        .quickLookPreview($attachmentPreview)
+        .onChange(of: chat.currentChatID) { _, _ in
+            attachmentDraft.discard()
+            attachmentSource = nil
+            attachmentPreview = nil
+        }
         .sheet(item: $presentedSheet) { sheet in
             switch sheet {
             case .models, .catalog:
@@ -72,6 +86,22 @@ struct KonturRootView: View {
             Button("Закрыть", role: .cancel) { chat.errorMessage = nil }
         } message: {
             Text(chat.errorMessage ?? "")
+        }
+        .alert("Не удалось добавить вложение", isPresented: Binding(
+            get: { attachmentDraft.errorMessage != nil },
+            set: { if !$0 { attachmentDraft.errorMessage = nil } }
+        )) {
+            Button("Закрыть", role: .cancel) { attachmentDraft.errorMessage = nil }
+        } message: {
+            Text(attachmentDraft.errorMessage ?? "")
+        }
+        .alert("Камера недоступна", isPresented: $cameraAccessDenied) {
+            Button("Открыть настройки") {
+                if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
+            }
+            Button("Отмена", role: .cancel) {}
+        } message: {
+            Text("Разрешите этому приложению доступ к камере в настройках iPhone.")
         }
     }
 
@@ -195,13 +225,20 @@ struct KonturRootView: View {
         if message.role == .user {
             HStack {
                 Spacer(minLength: 48)
-                Text(message.text)
-                    .textSelection(.enabled)
-                    .padding(.horizontal, 15)
-                    .padding(.vertical, 11)
-                    .background(KonturTheme.raised, in: RoundedRectangle(cornerRadius: 18))
+                VStack(alignment: .trailing, spacing: 6) {
+                    ForEach(message.attachments) { attachment in
+                        ChatAttachmentTile(attachment: attachment, onPreview: { preview(attachment) })
+                    }
+                    if !message.text.isEmpty {
+                        Text(message.text)
+                            .textSelection(.enabled)
+                            .padding(.horizontal, 15)
+                            .padding(.vertical, 11)
+                            .background(KonturTheme.raised, in: RoundedRectangle(cornerRadius: 18))
+                            .accessibilityLabel("Вы, \(message.text)")
+                    }
+                }
             }
-            .accessibilityLabel("Вы, \(message.text)")
         } else {
             AssistantMessageView(
                 message: message,
@@ -212,31 +249,36 @@ struct KonturRootView: View {
     }
 
     private var composer: some View {
-        HStack(alignment: .bottom, spacing: 10) {
-            TextField(
-                "Сообщение",
-                text: $draft,
-                prompt: Text("Сообщение").foregroundColor(KonturTheme.muted),
-                axis: .vertical
-            )
+        VStack(alignment: .leading, spacing: 5) {
+            if !attachmentDraft.attachments.isEmpty || attachmentDraft.isImporting {
+                composerAttachments
+            }
+            HStack(alignment: .bottom, spacing: 7) {
+                attachmentMenu
+                TextField(
+                    "Сообщение",
+                    text: $draft,
+                    prompt: Text("Сообщение").foregroundColor(KonturTheme.muted),
+                    axis: .vertical
+                )
                 .foregroundStyle(KonturTheme.text)
                 .focused($composerFocused)
                 .lineLimit(1...5)
                 .padding(.vertical, 11)
                 .accessibilityIdentifier("chatInput")
 
-            if chat.isGenerating {
-                composerButton(title: "Остановить ответ", icon: "stop.fill", enabled: true) {
-                    chat.stop()
-                }
-            } else {
-                composerButton(title: "Отправить", icon: "arrow.up", enabled: !trimmedDraft.isEmpty) {
-                    send()
+                if chat.isGenerating {
+                    composerButton(title: "Остановить ответ", icon: "stop.fill", enabled: true) {
+                        chat.stop()
+                    }
+                } else {
+                    composerButton(title: "Отправить", icon: "arrow.up", enabled: canSendDraft) {
+                        send()
+                    }
                 }
             }
+            .padding(.horizontal, 7)
         }
-        .padding(.leading, 14)
-        .padding(.trailing, 7)
         .padding(.vertical, 7)
         .modifier(KonturPanel(cornerRadius: 23))
         .frame(maxWidth: 720)
@@ -244,6 +286,75 @@ struct KonturRootView: View {
         .padding(.horizontal, 18)
         .padding(.vertical, 8)
         .background(KonturTheme.background)
+    }
+
+    private var composerAttachments: some View {
+        ScrollView(.horizontal) {
+            HStack(spacing: 6) {
+                ForEach(attachmentDraft.attachments) { attachment in
+                    ChatAttachmentTile(
+                        attachment: attachment,
+                        onPreview: { preview(attachment) },
+                        onRemove: { attachmentDraft.remove(attachment) }
+                    )
+                }
+                if attachmentDraft.isImporting {
+                    ProgressView("Добавление…")
+                        .font(.caption)
+                        .tint(KonturTheme.accent)
+                        .padding(.horizontal, 8)
+                        .accessibilityIdentifier("chatAttachmentImporting")
+                }
+            }
+            .padding(.horizontal, 7)
+        }
+        .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+        .scrollIndicators(.hidden)
+    }
+
+    private var attachmentMenu: some View {
+        Menu {
+            Button("Файлы", systemImage: "folder") { chooseAttachmentSource(.files) }
+                .accessibilityIdentifier("attachChatFiles")
+            Button("Фото и видео", systemImage: "photo.on.rectangle") { chooseAttachmentSource(.photos) }
+                .accessibilityIdentifier("attachChatPhotos")
+            Button("Камера", systemImage: "camera") { chooseAttachmentSource(.camera) }
+                .disabled(!ChatAttachmentCamera.isAvailable)
+                .accessibilityIdentifier("attachChatCamera")
+        } label: {
+            Image(systemName: "plus")
+                .font(.system(size: 17, weight: .semibold))
+                .foregroundStyle(KonturTheme.muted)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .disabled(attachmentDraft.isImporting)
+        .accessibilityLabel("Добавить вложение")
+        .accessibilityIdentifier("chatAttachmentsMenu")
+    }
+
+    private func chooseAttachmentSource(_ source: ChatAttachmentSource) {
+        composerFocused = false
+        guard source == .camera else {
+            attachmentSource = source
+            return
+        }
+
+        let chatID = chat.currentChatID
+        Task {
+            let allowed = await ChatAttachmentCamera.canCapture()
+            guard chatID == chat.currentChatID, presentedSheet == nil, !historyIsOpen else { return }
+            if allowed {
+                attachmentSource = .camera
+            } else {
+                cameraAccessDenied = true
+            }
+        }
+    }
+
+    private func preview(_ attachment: ChatAttachment) {
+        composerFocused = false
+        attachmentPreview = attachment.fileURL
     }
 
     private func composerButton(title: String, icon: String, enabled: Bool, action: @escaping () -> Void) -> some View {
@@ -263,15 +374,20 @@ struct KonturRootView: View {
         draft.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    private var canSendDraft: Bool {
+        !attachmentDraft.isImporting && (!trimmedDraft.isEmpty || !attachmentDraft.attachments.isEmpty)
+    }
+
     private func send() {
-        guard !trimmedDraft.isEmpty else { return }
-        guard let selectedModel else {
+        guard canSendDraft else { return }
+        let selected = selectedModel
+        if !trimmedDraft.isEmpty && selected == nil {
             present(.models)
             return
         }
-        chat.send(trimmedDraft, using: selectedModel)
-        if chat.isGenerating {
+        if chat.send(trimmedDraft, attachments: attachmentDraft.attachments, using: selected) {
             draft = ""
+            attachmentDraft.didSend()
             composerFocused = false
         }
     }
