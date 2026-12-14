@@ -7,6 +7,8 @@ struct KonturRootView: View {
     @AppStorage("selectedModelID") private var selectedModelID = ""
     @State private var draft = ""
     @State private var presentedSheet: Sheet?
+    @State private var modelPickerOpen = false
+    @State private var sheetAfterModelPicker: Sheet?
     @State private var historyIsOpen = false
     @State private var transcriptPosition = ScrollPosition(edge: .bottom)
     @State private var transcriptScrollPhase = ScrollPhase.idle
@@ -23,10 +25,6 @@ struct KonturRootView: View {
 
     private var selectedModel: InstalledModel? {
         library.installed.first { $0.id == selectedModelID } ?? library.installed.first
-    }
-
-    private var toolbarModelName: String? {
-        chat.messages.isEmpty ? nil : selectedModel?.name
     }
 
     var body: some View {
@@ -89,66 +87,63 @@ struct KonturRootView: View {
             .buttonStyle(.plain)
             .accessibilityLabel("Модели")
 
-            Menu {
-                if !library.installed.isEmpty {
-                    Section("На устройстве") {
-                        ForEach(library.installed) { model in
-                            Button {
-                                selectedModelID = model.id
-                            } label: {
-                                if model.id == selectedModel?.id {
-                                    Label(model.name, systemImage: "checkmark")
-                                } else {
-                                    Text(model.name)
-                                }
-                            }
-                        }
-                    }
-                }
-                Button {
-                    present(.models)
-                } label: {
-                    Label("Управление моделями", systemImage: "square.stack")
-                }
-                Button {
-                    present(.catalog)
-                } label: {
-                    Label("Поиск на Hugging Face", systemImage: "magnifyingglass")
-                }
-            } label: {
-                if let toolbarModelName {
-                    HStack(spacing: 7) {
-                        Text(toolbarModelName)
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(KonturTheme.text)
-                            .lineLimit(1)
-                        Image(systemName: "chevron.up.chevron.down")
-                            .font(.system(size: 9, weight: .bold))
-                            .foregroundStyle(KonturTheme.accent)
-                    }
-                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-                    .contentShape(Rectangle())
-                } else {
-                    Image(systemName: "chevron.up.chevron.down")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(KonturTheme.accent)
-                        .frame(width: 44, height: 44)
-                        .modifier(KonturPanel(cornerRadius: 15))
-                        .contentShape(Rectangle())
-                }
-            }
-            .menuStyle(.borderlessButton)
-            .accessibilityLabel("Выбор модели")
-            .accessibilityValue(toolbarModelName ?? "")
-
-            if toolbarModelName == nil {
-                Spacer(minLength: 0)
-            }
-
+            modelPicker
             KonturIconButton(title: "Новый чат", icon: "square.and.pencil", action: startChat)
         }
         .padding(.horizontal, 18)
         .padding(.vertical, 9)
+    }
+
+    private var modelPicker: some View {
+        Button {
+            composerFocused = false
+            modelPickerOpen = true
+        } label: {
+            HStack(spacing: 7) {
+                Text(selectedModel?.name ?? "Выбрать модель")
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Spacer(minLength: 0)
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundStyle(KonturTheme.accent)
+                    .accessibilityHidden(true)
+            }
+            .padding(.horizontal, 10)
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            .modifier(KonturPanel(cornerRadius: 15))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Выбор модели")
+        .accessibilityValue(selectedModel?.name ?? "")
+        .accessibilityIdentifier("modelPicker")
+        .popover(isPresented: $modelPickerOpen, arrowEdge: .top) {
+            ModelSelectionPopover(
+                models: library.installed,
+                selectedID: selectedModel?.id,
+                onSelect: { model in
+                    selectedModelID = model.id
+                    modelPickerOpen = false
+                },
+                onManage: { openAfterModelPicker(.models) },
+                onCatalog: { openAfterModelPicker(.catalog) }
+            )
+            .presentationCompactAdaptation(.popover)
+            .presentationBackground(KonturTheme.surface)
+            .accessibilityAction(.escape) { modelPickerOpen = false }
+            .onDisappear {
+                guard let destination = sheetAfterModelPicker else { return }
+                sheetAfterModelPicker = nil
+                present(destination)
+            }
+        }
+    }
+
+    private func openAfterModelPicker(_ sheet: Sheet) {
+        sheetAfterModelPicker = sheet
+        modelPickerOpen = false
     }
 
     private var emptyChat: some View {
@@ -353,5 +348,89 @@ struct KonturRootView: View {
     private func deleteChat(_ id: UUID) {
         if id == chat.currentChatID { draft = "" }
         chat.deleteChat(id)
+    }
+}
+
+private struct ModelSelectionPopover: View {
+    let models: [InstalledModel]
+    let selectedID: String?
+    let onSelect: (InstalledModel) -> Void
+    let onManage: () -> Void
+    let onCatalog: () -> Void
+
+    var body: some View {
+        ViewThatFits(in: .vertical) {
+            contents.fixedSize(horizontal: false, vertical: true)
+            ScrollViewReader { proxy in
+                ScrollView { contents }
+                    .onAppear {
+                        if let selectedID { proxy.scrollTo(selectedID) }
+                    }
+            }
+        }
+        .frame(width: 272)
+        .frame(maxHeight: 440)
+        .foregroundStyle(KonturTheme.text)
+    }
+
+    private var contents: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            if !models.isEmpty {
+                Text("На устройстве")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(KonturTheme.muted)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .accessibilityAddTraits(.isHeader)
+                ForEach(models) { model in
+                    modelRow(model)
+                        .id(model.id)
+                }
+                Divider().overlay(KonturTheme.line)
+                    .padding(.vertical, 4)
+            }
+            actionRow("Управление моделями", icon: "square.stack", action: onManage)
+            actionRow("Поиск на Hugging Face", icon: "magnifyingglass", action: onCatalog)
+        }
+        .padding(10)
+    }
+
+    private func modelRow(_ model: InstalledModel) -> some View {
+        let isSelected = model.id == selectedID
+        return Button {
+            onSelect(model)
+        } label: {
+            Text(model.name)
+                .font(.subheadline)
+                .multilineTextAlignment(.leading)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                .overlay {
+                    if isSelected {
+                        RoundedRectangle(cornerRadius: 9)
+                            .strokeBorder(KonturTheme.accent, lineWidth: 1.5)
+                            .allowsHitTesting(false)
+                            .accessibilityHidden(true)
+                    }
+                }
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("modelPickerItem")
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+
+    private func actionRow(_ title: String, icon: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Label(title, systemImage: icon)
+                .font(.subheadline)
+                .multilineTextAlignment(.leading)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 }

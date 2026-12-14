@@ -55,7 +55,6 @@ struct ModelsSheet: View {
     private var manager: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 26) {
-                ModelDeviceMemorySummary(device: device)
                 if !library.downloads.isEmpty {
                     downloadSection
                 }
