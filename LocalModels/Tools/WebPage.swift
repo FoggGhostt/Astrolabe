@@ -18,18 +18,21 @@ struct WebPage: Sendable {
     let title: String
     let links: [WebPageLink]
     let sections: [Section]
-    let isTruncated: Bool
 
     var hasContent: Bool { !sections.isEmpty || !links.isEmpty }
 
-    func rankedLinks(focus: String, limit: Int) -> [WebPageLink] {
-        guard limit > 0 else { return [] }
+    var fullText: String {
+        formattedText(sections.map { formattedSection($0, blocks: $0.blocks) })
+    }
+
+    func rankedLinks(focus: String) -> [WebPageLink] {
         let terms = PageFocus(focus)
+        guard !terms.terms.isEmpty else { return links }
         let scores: [Rank] = links.indices.map { index in
             let link = links[index]
             return Rank(index: index, score: 4 * terms.score(link.label) + terms.score(link.context))
         }
-        return scores.sorted(by: Rank.precedes).prefix(limit).map { links[$0.index] }
+        return scores.sorted(by: Rank.precedes).map { links[$0.index] }
     }
 
     func confidentLink(focus: String, candidates: [WebPageLink]) -> WebPageLink? {
@@ -52,94 +55,44 @@ struct WebPage: Sendable {
         return isTied ? nil : best
     }
 
-    func excerpt(focus: String = "", limit: Int = 5000) -> String {
-        guard limit > 0 else { return "" }
-        let heading = [title, url.absoluteString].filter { !$0.isEmpty }.joined(separator: "\n")
-        let notice = "\n[Текст показан фрагментами.]"
-        let room = max(0, limit - heading.count - notice.count - 2)
-        let fragment = url.fragment
-        let matchingSection = fragment.flatMap { name in
+    func prioritizedText(focus: String) -> String {
+        let query = PageFocus([focus, url.fragment ?? ""].joined(separator: " "))
+        guard !query.terms.isEmpty else { return fullText }
+        let matchingSection = url.fragment.flatMap { name in
             sections.firstIndex { $0.anchors.contains(WebPageText.anchorKey(name)) }
         }
-        let focus = PageFocus([focus, fragment ?? ""].joined(separator: " "))
-        var candidates = Array(sections.indices)
+        let anchored: Range<Int>
         if let index = matchingSection {
             let level = sections[index].level
             let next = sections.indices.dropFirst(index + 1).first { sections[$0].level <= level } ?? sections.endIndex
-            candidates = Array(index..<next)
-        } else if !focus.terms.isEmpty {
-            let ranks: [Rank] = candidates.map { index in
-                let section = sections[index]
-                let bestBlock = section.blocks.map { focus.score($0) }.max() ?? 0
-                return Rank(index: index, score: focus.score(section.title) * 5 + bestBlock * 2)
-            }
-            let ranked = ranks.sorted(by: Rank.precedes)
-            if let best = ranked.first, best.score > 0 {
-                candidates = ranked.filter { $0.score > 0 }.prefix(5).map(\.index)
-            }
+            anchored = index..<next
+        } else {
+            anchored = 0..<0
         }
 
-        var output = ""
-        var includedBlocks = 0
-        var includedSections = 0
-        for (position, index) in candidates.enumerated() {
-            let available = room - output.count
-            guard available > 1 else { break }
-            let section = sections[index]
-            let prioritize = candidates.count > 1 && (!focus.terms.isEmpty || matchingSection != nil)
-            let budget = prioritize && position == 0 ? min(available, max(room * 3 / 4, 800)) : available
-            let separator = output.isEmpty ? "" : "\n\n"
-            let sectionTitle = section.title.isEmpty ? "" : section.title + "\n"
-            var remaining = budget - separator.count - sectionTitle.count
-            guard remaining > 0 else { continue }
-            let blockIndices = Self.selectedBlocks(section.blocks, focus: focus, budget: remaining)
-            guard !blockIndices.isEmpty || !sectionTitle.isEmpty else { continue }
-            output += separator + sectionTitle
-            includedSections += 1
-            for blockIndex in blockIndices {
-                let block = section.blocks[blockIndex]
-                guard remaining > 0 else { break }
-                let text = String(block.prefix(remaining))
-                output += text
-                if text == block { includedBlocks += 1 }
-                remaining -= text.count
-                if remaining > 0, blockIndex != blockIndices.last {
-                    output += "\n"
-                    remaining -= 1
-                }
+        var ranks: [Rank] = []
+        var rendered = sections.map { _ in "" }
+        for (index, section) in sections.enumerated() {
+            let blockRanks = section.blocks.enumerated().map { Rank(index: $0.offset, score: query.score($0.element)) }
+            let bestBlock = blockRanks.reduce(0) { max($0, $1.score) }
+            let ordered = blockRanks.sorted(by: Rank.precedes).map { section.blocks[$0.index] }
+            rendered[index] = formattedSection(section, blocks: ordered)
+            if !anchored.contains(index) {
+                ranks.append(Rank(index: index, score: query.score(section.title) * 5 + bestBlock * 2))
             }
         }
-        let totalBlocks = sections.reduce(0) { $0 + $1.blocks.count }
-        let clipped = isTruncated || includedBlocks < totalBlocks || includedSections < sections.count
-        let result = output.isEmpty ? heading : heading + "\n\n" + output
-        return String((clipped ? result + notice : result).prefix(limit))
+        let ordered = anchored.map { rendered[$0] } + ranks.sorted(by: Rank.precedes).map { rendered[$0.index] }
+        return formattedText(ordered)
     }
 
-    private static func selectedBlocks(_ blocks: [String], focus: PageFocus, budget: Int) -> [Int] {
-        let total = blocks.reduce(0) { $0 + $1.count + 1 }
-        guard total > budget, !focus.terms.isEmpty else { return Array(blocks.indices) }
-        let ranks: [Rank] = blocks.indices.map { Rank(index: $0, score: focus.score(blocks[$0])) }
-        let ranked = ranks.sorted(by: Rank.precedes)
-        guard let best = ranked.first, best.score > 0 else { return Array(blocks.indices) }
-        var selected: Set<Int> = [best.index]
-        var available = budget - blocks[best.index].count - 1
-        for item in ranked.dropFirst() where item.score > 0 && available > 0 {
-            let count = blocks[item.index].count + 1
-            if count <= available {
-                selected.insert(item.index)
-                available -= count
-            }
-        }
-        for index in selected.sorted() {
-            for neighbor in [index - 1, index + 1] where blocks.indices.contains(neighbor) && !selected.contains(neighbor) {
-                let count = blocks[neighbor].count + 1
-                if count <= available {
-                    selected.insert(neighbor)
-                    available -= count
-                }
-            }
-        }
-        return selected.sorted()
+    private func formattedText(_ sections: [String]) -> String {
+        let heading = [title, url.absoluteString].filter { !$0.isEmpty }.joined(separator: "\n")
+        return ([heading] + sections).filter { !$0.isEmpty }.joined(separator: "\n\n")
+    }
+
+    private func formattedSection(_ section: Section, blocks: [String]) -> String {
+        if section.title.isEmpty { return blocks.joined(separator: "\n") }
+        return ([section.title] + blocks).joined(separator: "\n")
     }
 
     private struct Rank {

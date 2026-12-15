@@ -1,0 +1,142 @@
+import Foundation
+
+enum ChatToolIntent {
+    enum Route {
+        case classify([ChatTool])
+        case read(URL, request: String)
+        case unavailable(ChatTool)
+        case missingAddress
+    }
+
+    static func route(request: String, messages: [LlamaMessage], enabled: [ChatTool]) -> Route {
+        let current = UserRequest(request)
+        let explicitlyRequested = ChatTool.allCases.filter { current.explicitlyRequests($0) }
+        let otherTools = explicitlyRequested.filter { $0 != .fetchURL }
+        if !otherTools.isEmpty {
+            let available = otherTools.filter(enabled.contains)
+            return available.isEmpty ? .unavailable(otherTools[0]) : .classify(available)
+        }
+
+        if !current.blocksReading, !current.isAboutCode || explicitlyRequested.contains(.fetchURL) {
+            if let url = current.urls.first, current.requestsPage || current.isJustAddress {
+                return enabled.contains(.fetchURL) ? .read(url, request: request) : .unavailable(.fetchURL)
+            }
+
+            if current.urls.isEmpty, current.refersToEarlierPage {
+                if let earlier = previousLinkRequest(in: messages, current: request),
+                   let url = earlier.urls.first {
+                    guard enabled.contains(.fetchURL) else { return .unavailable(.fetchURL) }
+                    return .read(url, request: """
+                    Исходный запрос пользователя:
+                    \(earlier.original)
+
+                    Уточнение пользователя:
+                    \(request)
+                    """)
+                }
+                if explicitlyRequested.contains(.fetchURL) || current.requestsPage {
+                    return enabled.contains(.fetchURL) ? .missingAddress : .unavailable(.fetchURL)
+                }
+            }
+        }
+
+        let canReadSuppliedAddress = !current.urls.isEmpty && !current.blocksReading && !current.isAboutCode && !current.isGreeting
+        let canOfferSearch = current.urls.isEmpty && !current.blocksSearch
+        return .classify(enabled.filter { tool in
+            switch tool {
+            case .runPython: true
+            case .fetchURL: canReadSuppliedAddress
+            case .webSearch: canOfferSearch
+            }
+        })
+    }
+
+    private static func previousLinkRequest(in messages: [LlamaMessage], current: String) -> UserRequest? {
+        guard let last = messages.last, last.role == "user" else { return nil }
+        let separator = "\n\n" + current
+        let combined = last.content.hasSuffix(separator) ? [String(last.content.dropLast(separator.count))] : []
+        let previous = messages.dropLast().reversed().filter { $0.role == "user" }.map(\.content)
+        for text in combined + previous {
+            let candidate = UserRequest(text)
+            guard !candidate.urls.isEmpty else { continue }
+            guard !candidate.blocksReading, !candidate.isAboutCode else { return nil }
+            return candidate
+        }
+        return nil
+    }
+
+    private struct UserRequest {
+        let original: String
+        let prose: String
+        let urls: [URL]
+
+        init(_ text: String) {
+            original = text
+            let links = WebPageNavigation.httpsLinks(in: text)
+            urls = links.map(\.url)
+            var cursor = text.startIndex
+            var remaining = ""
+            for link in links {
+                remaining += text[cursor..<link.range.lowerBound]
+                remaining += " "
+                cursor = link.range.upperBound
+            }
+            prose = remaining + text[cursor...]
+        }
+
+        var isJustAddress: Bool {
+            !urls.isEmpty && prose.trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters)).isEmpty
+        }
+
+        var requestsPage: Bool {
+            explicitlyRequests(.fetchURL) || matches(
+                #"\b(?:прочитай(?:те)?|прочти(?:те)?|почитай(?:те)?|читай(?:те)?|открой(?:те)?|посмотри(?:те)?|перейди(?:те)?|проверь(?:те)?|найди(?:те)?|узнай(?:те)?|изучи(?:те)?|разбери(?:те)?|скачай(?:те)?|перескажи(?:те)?|read|open|visit|fetch|follow|inspect|check|find|summari[sz]e)\b|\b(?:что\s+(?:на|по|в|там|здесь)|о\s+ч[её]м|what\s+(?:is\s+(?:on|at|in)|does))\b"#
+            )
+        }
+
+        var refersToEarlierPage: Bool {
+            let mentionsPage = matches(#"\b(?:ссылк\w*|страниц\w*|сайт\w*|links?|pages?|sites?)\b"#)
+            let earlier = matches(#"\b(?:там|на\s+не[йм]|предыдущ\w*|выше|эт\w*\s+(?:ссылк\w*|страниц\w*|сайт\w*)|there|earlier|previous|that\s+(?:link|page|site))\b"#)
+            return explicitlyRequests(.fetchURL) || (mentionsPage && (earlier || requestsPage))
+        }
+
+        var isAboutCode: Bool {
+            matches(#"^\s*(?:(?:напиши|покажи|приведи|исправь|проверь|разбери|объясни|отладь)\s+(?:мне\s+)?(?:этот\s+)?(?:пример|код|скрипт|функцию)|как\s+(?:мне\s+)?(?:в\s+\S+\s+)?(?:открыть|прочитать|читать|получить|проверить|обработать|извлечь)|(?:write|show|fix|check|review|explain|debug)\s+(?:me\s+)?(?:the\s+|this\s+|an?\s+)?(?:example|code|script|function)|how\s+(?:do\s+i|to)\s+(?:open|read|fetch|process))\b"#)
+        }
+
+        var isGreeting: Bool {
+            matches(#"^\s*(?:привет(?:ствую)?|добрый\s+(?:день|вечер)|здравствуйте|здравствуй|hi|hello|hey|good\s+(?:morning|afternoon|evening))(?:[\s!,.-]*(?:как\s+дела|how\s+are\s+you))?[\s,!?\.]*$"#)
+        }
+
+        var blocksReading: Bool {
+            matches(#"\b(?:не\s+(?:(?:надо|нужно|следует)\s+)?(?:читай\w*|прочитай\w*|читать|прочитать|открывай\w*|открой\w*|открывать|переходи\w*|перейди\w*|переходить|ходи\w*|заходи\w*)|(?:не\s+(?:используй\w*|вызови\w*)|а\s+не|без)\s+(?:fetch_url|чтени[ея]\s+(?:веб[ -])?(?:страниц\w*|ссыл\w*))|(?:do\s+not|don['’]t)\s+(?:read|open|follow|fetch|use\s+fetch_url)|without\s+(?:reading|opening|following))\b"#)
+        }
+
+        var blocksSearch: Bool {
+            matches(#"\b(?:не\s+(?:(?:надо|нужно|следует)\s+)?(?:ищи\w*|искать|гугли\w*|гуглить)|(?:не\s+(?:используй\w*|вызови\w*)|а\s+не|без)\s+(?:поиск\w*|web_search|google|гугл\w*)|(?:do\s+not|don['’]t)\s+(?:search|google|use\s+web_search)|without\s+(?:web\s+)?search)\b"#)
+        }
+
+        func explicitlyRequests(_ tool: ChatTool) -> Bool {
+            let names: String = switch tool {
+            case .runPython: #"run_python|python"#
+            case .webSearch: #"web_search|поиск\w*|google|гугл\w*"#
+            case .fetchURL: #"fetch_url|чтени[ея]\s+(?:веб[ -])?(?:страниц\w*|ссыл\w*)|получ(?:е)?ни[ея]\s+ссылк\w*"#
+            }
+            let command = #"\b(?:use|call|run|execute|вызови\w*|используй\w*|запусти\w*|выбери\w*)\s+(?:the\s+)?[`"«]?(?:\#(names))\b"#
+            switch tool {
+            case .runPython:
+                return matches(command)
+            case .fetchURL:
+                return !blocksReading && matches(command)
+            case .webSearch:
+                return !blocksSearch && (matches(command) || matches(
+                    #"\b(?:найди\w*|поищи\w*|посмотри\w*|открой\w*|search|find|look\s+up)\s+[^.!?\n]*?\b(?:в|через|on|with|using|via)\s+(?:google|гугл\w*)\b|^\s*(?:погугли\b|google\s+)"#
+                ))
+            }
+        }
+
+        private func matches(_ pattern: String) -> Bool {
+            prose.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil
+        }
+    }
+}

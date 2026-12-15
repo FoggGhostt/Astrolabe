@@ -2,8 +2,7 @@ import Darwin
 import Foundation
 
 enum WebChatTools {
-    private static let maximumResponseBytes = 2 * 1024 * 1024
-    private static let maximumRedirects = 4
+    private static let resourceTimeout = TimeInterval(20)
 
     static func googleSearchURL(query: String) throws -> URL {
         let query = query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -21,7 +20,7 @@ enum WebChatTools {
     }
 
     static func fetch(url: String) async throws -> String {
-        try await fetchPage(url: url).excerpt()
+        try await fetchPage(url: url).fullText
     }
 
     static func fetchPage(url: String) async throws -> WebPage {
@@ -32,8 +31,16 @@ enum WebChatTools {
 
         let session = makeSession()
         defer { session.invalidateAndCancel() }
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: .seconds(resourceTimeout))
+        var visited = Set<URL>()
         var destination = initialURL
-        for redirect in 0...maximumRedirects {
+        while true {
+            try Task.checkCancellation()
+            guard clock.now < deadline else { throw URLError(.timedOut) }
+            guard let requestURL = redirectIdentity(of: destination), visited.insert(requestURL).inserted else {
+                throw WebChatToolError.redirect
+            }
             try await PublicWebAddress.validate(destination)
             var request = URLRequest(url: destination)
             request.setValue("text/html, application/xhtml+xml, text/plain;q=0.9, text/markdown;q=0.8, text/csv;q=0.7, application/json;q=0.7",
@@ -42,8 +49,7 @@ enum WebChatTools {
             let http = try requireHTTP(response)
             if [301, 302, 303, 307, 308].contains(http.statusCode) {
                 bytes.task.cancel()
-                guard redirect < maximumRedirects,
-                      let location = http.value(forHTTPHeaderField: "Location"), location.utf8.count <= 2_048,
+                guard let location = http.value(forHTTPHeaderField: "Location"), location.utf8.count <= 2_048,
                       let next = URL(string: location, relativeTo: destination)?.absoluteURL else {
                     throw WebChatToolError.redirect
                 }
@@ -64,21 +70,34 @@ enum WebChatTools {
             guard isHTML || isJSON || ["text/plain", "text/markdown", "text/csv"].contains(mimeType) else {
                 throw WebChatToolError.unsupportedContent
             }
-            let (data, partialResponse) = try await readPrefix(bytes)
+            var data = Data()
+            for try await byte in bytes { data.append(byte) }
+            try Task.checkCancellation()
             let source = WebPageText.decode(data, encodingName: http.textEncodingName)
             let page = isHTML
-                ? WebPageText.html(source, url: destination, isTruncated: partialResponse)
-                : WebPageText.plain(source, url: destination, isTruncated: partialResponse)
+                ? WebPageText.html(source, url: destination)
+                : WebPageText.plain(source, url: destination)
             guard page.hasContent else { throw WebChatToolError.emptyPage }
             return page
         }
-        throw WebChatToolError.redirect
+    }
+
+    private static func redirectIdentity(of url: URL) -> URL? {
+        guard var components = URLComponents(url: url.standardized, resolvingAgainstBaseURL: true) else {
+            return nil
+        }
+        components.host = components.host?.lowercased()
+        components.scheme = components.scheme?.lowercased()
+        components.fragment = nil
+        if components.port == 443 { components.port = nil }
+        if components.path.isEmpty { components.path = "/" }
+        return components.url
     }
 
     private static func makeSession() -> URLSession {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = 12
-        configuration.timeoutIntervalForResource = 20
+        configuration.timeoutIntervalForResource = resourceTimeout
         configuration.httpShouldSetCookies = false
         configuration.httpCookieStorage = nil
         configuration.urlCredentialStorage = nil
@@ -95,18 +114,6 @@ enum WebChatTools {
         guard (200...299).contains(response.statusCode) else {
             throw WebChatToolError.httpStatus(response.statusCode)
         }
-    }
-
-    private static func readPrefix(_ bytes: URLSession.AsyncBytes) async throws -> (Data, Bool) {
-        var data = Data()
-        for try await byte in bytes {
-            if data.count == maximumResponseBytes {
-                bytes.task.cancel()
-                return (data, true)
-            }
-            data.append(byte)
-        }
-        return (data, false)
     }
 
     private final class NoRedirects: NSObject, URLSessionTaskDelegate {
@@ -208,7 +215,7 @@ private enum WebChatToolError: LocalizedError {
         case .nonPublicURL: "Инструмент открывает ссылки только на общедоступные сайты."
         case .hostLookup: "Не удалось найти адрес сайта. Проверьте ссылку и подключение к интернету."
         case .invalidResponse: "Сайт вернул некорректный ответ."
-        case .redirect: "Сайт перенаправил запрос слишком много раз или вернул некорректную ссылку."
+        case .redirect: "Сайт повторил перенаправление или вернул некорректную ссылку."
         case .unsupportedContent: "По ссылке нет HTML-страницы или поддерживаемого текстового файла."
         case .emptyPage: "В ответе сайта не найден читаемый текст."
         case .httpStatus(let code): "Сайт ответил ошибкой HTTP \(code)."

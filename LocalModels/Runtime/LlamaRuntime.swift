@@ -9,12 +9,17 @@ struct LlamaMessage: Sendable {
         let text: String?
         let isToolResult: Bool
         let wasTruncated: Bool
+        let usesFullContext: Bool
 
-        init(name: String, text: String?, isToolResult: Bool = false, wasTruncated: Bool = false) {
+        init(
+            name: String, text: String?, isToolResult: Bool = false,
+            wasTruncated: Bool = false, usesFullContext: Bool = false
+        ) {
             self.name = name
             self.text = text
             self.isToolResult = isToolResult
             self.wasTruncated = wasTruncated
+            self.usesFullContext = usesFullContext
         }
     }
 
@@ -415,9 +420,8 @@ final class LlamaRuntime: @unchecked Sendable {
         let system = messages.prefix(while: { $0.role == "system" })
         let conversation = messages[system.endIndex...lastUser]
         let attachmentByteBudget = min(8192, limit * 2)
-        func encode(_ history: [LlamaMessage]) throws -> (
-            tokens: [llama_token], format: LlamaOutputFormat, startsInReasoning: Bool
-        ) {
+        typealias Prompt = (tokens: [llama_token], format: LlamaOutputFormat, startsInReasoning: Bool)
+        func encode(_ history: [LlamaMessage]) throws -> Prompt {
             try cancellation.check()
             let formatted = try format(
                 history, template: template, source: source,
@@ -430,18 +434,75 @@ final class LlamaRuntime: @unchecked Sendable {
             return (tokens, outputFormat, startsInReasoning)
         }
 
+        func fitFullContext(
+            in history: [LlamaMessage], fullByteCount: Int, canShrink: Bool
+        ) throws -> Prompt? {
+            var regularBudget = attachmentByteBudget
+            var lower = min(fullByteCount, limit * 2)
+
+            func encodeAttachments(fullBudget: Int) throws -> Prompt {
+                try encode(attachmentPrompt(
+                    in: history, excerptByteBudget: regularBudget, fullContextByteBudget: fullBudget,
+                    vocabulary: vocabulary
+                ))
+            }
+
+            var best = try encodeAttachments(fullBudget: lower)
+            var upper = fullByteCount
+            if best.tokens.count > limit {
+                guard canShrink else { return nil }
+                while best.tokens.count > limit && (regularBudget > 0 || lower > 0) {
+                    regularBudget /= 2
+                    lower /= 2
+                    best = try encodeAttachments(fullBudget: lower)
+                }
+                guard best.tokens.count <= limit else { return nil }
+            }
+
+            // Probe progressively so a small context never requires tokenizing an entire large page.
+            while lower < upper {
+                let probe = lower + min(max(1, lower), upper - lower)
+                let candidate = try encodeAttachments(fullBudget: probe)
+                guard candidate.tokens.count <= limit else {
+                    upper = probe - 1
+                    break
+                }
+                lower = probe
+                best = candidate
+            }
+            while lower < upper {
+                let probe = lower + (upper - lower + 1) / 2
+                let candidate = try encodeAttachments(fullBudget: probe)
+                if candidate.tokens.count <= limit {
+                    lower = probe
+                    best = candidate
+                } else {
+                    upper = probe - 1
+                }
+            }
+            return best
+        }
+
         var firstTurn = conversation.startIndex
         while true {
             let history = Array(system) + conversation[firstTurn...]
             let isLastTurn = firstTurn == lastUser
             let hasAttachments = history.contains { $0.role == "user" && !$0.attachments.isEmpty }
+            let fullByteCount = history.filter { $0.role == "user" }.flatMap(\.attachments)
+                .filter(\.usesFullContext).reduce(0) { $0 + ($1.text?.utf8.count ?? 0) }
+            if fullByteCount > 0,
+               let prompt = try fitFullContext(in: history, fullByteCount: fullByteCount, canShrink: isLastTurn) {
+                return prompt
+            }
             if hasAttachments && isLastTurn {
-                var excerptBytes = attachmentByteBudget
-                while true {
-                    let prompt = try encode(attachmentPrompt(in: history, excerptByteBudget: excerptBytes, vocabulary: vocabulary))
-                    if prompt.tokens.count <= limit { return prompt }
-                    guard excerptBytes > 0 else { break }
-                    excerptBytes /= 2
+                if fullByteCount == 0 {
+                    var excerptBytes = attachmentByteBudget
+                    while true {
+                        let prompt = try encode(attachmentPrompt(in: history, excerptByteBudget: excerptBytes, vocabulary: vocabulary))
+                        if prompt.tokens.count <= limit { return prompt }
+                        guard excerptBytes > 0 else { break }
+                        excerptBytes /= 2
+                    }
                 }
 
                 // Keep the original request when even the attachment descriptions take too much room.
@@ -454,10 +515,12 @@ final class LlamaRuntime: @unchecked Sendable {
                 throw LlamaError.promptTooLong
             }
 
-            let prompt = try encode(hasAttachments
-                ? attachmentPrompt(in: history, excerptByteBudget: attachmentByteBudget, vocabulary: vocabulary)
-                : history)
-            if prompt.tokens.count <= (isLastTurn ? lastTurnLimit : limit) { return prompt }
+            if fullByteCount == 0 {
+                let prompt = try encode(hasAttachments
+                    ? attachmentPrompt(in: history, excerptByteBudget: attachmentByteBudget, vocabulary: vocabulary)
+                    : history)
+                if prompt.tokens.count <= (isLastTurn ? lastTurnLimit : limit) { return prompt }
+            }
             let nextUser = conversation[(firstTurn + 1)...].firstIndex(where: { $0.role == "user" })
             guard let nextUser else { throw LlamaError.promptTooLong }
             firstTurn = nextUser
@@ -465,10 +528,24 @@ final class LlamaRuntime: @unchecked Sendable {
     }
 
     private func attachmentPrompt(
-        in messages: [LlamaMessage], excerptByteBudget: Int, vocabulary: OpaquePointer
+        in messages: [LlamaMessage],
+        excerptByteBudget: Int,
+        fullContextByteBudget: Int = 0,
+        vocabulary: OpaquePointer
     ) -> [LlamaMessage] {
         let attachments = messages.filter { $0.role == "user" }.flatMap(\.attachments)
-        let readable = attachments.filter { $0.text?.isEmpty == false }
+        let readable = attachments.filter { !$0.usesFullContext && $0.text?.isEmpty == false }
+        let fullSizes = attachments.filter(\.usesFullContext).compactMap { $0.text?.utf8.count }.sorted()
+        var remaining = fullContextByteBudget
+        var fullBytes = fullContextByteBudget
+        for (index, size) in fullSizes.enumerated() {
+            let share = remaining / (fullSizes.count - index)
+            if size > share {
+                fullBytes = share
+                break
+            }
+            remaining -= size
+        }
         let toolCount = readable.filter(\.isToolResult).count
         let attachmentCount = readable.count - toolCount
         let toolBudget = if toolCount == 0 { 0 }
@@ -486,12 +563,17 @@ final class LlamaRuntime: @unchecked Sendable {
                 guard !text.isEmpty else {
                     return "Вложение «\(name)»: содержимое не предоставлено."
                 }
-                let prefix = utf8Prefix(text, byteLimit: attachment.isToolResult ? toolBytes : excerptBytes)
+                let byteLimit = if attachment.usesFullContext { fullBytes }
+                    else if attachment.isToolResult { toolBytes }
+                    else { excerptBytes }
+                let prefix = utf8Prefix(text, byteLimit: byteLimit)
                 let excerpt = prefix.trimmingCharacters(in: .whitespacesAndNewlines)
                 if attachment.isToolResult {
                     let literal = attachmentLiteral(excerpt, vocabulary: vocabulary)
+                    let notice = attachment.usesFullContext && prefix.utf8.count < text.utf8.count
+                        ? "\n[Only part of the full text fits in the model context.]" : ""
                     return literal.isEmpty ? "Tool output (\(name)) is unavailable in this context."
-                        : "Tool output (\(name)):\n\(literal)"
+                        : "Tool output (\(name)):\n\(literal)\(notice)"
                 }
                 guard !excerpt.isEmpty else {
                     return "Вложение «\(name)»: текст не помещается в отведённый контекст."
@@ -529,6 +611,7 @@ final class LlamaRuntime: @unchecked Sendable {
 
     private func utf8Prefix(_ text: String, byteLimit: Int) -> String {
         let bytes = text.utf8
+        if bytes.count <= byteLimit { return text }
         var end = bytes.index(bytes.startIndex, offsetBy: byteLimit, limitedBy: bytes.endIndex) ?? bytes.endIndex
         while end < bytes.endIndex, bytes[end] & 0xC0 == 0x80 {
             bytes.formIndex(before: &end)

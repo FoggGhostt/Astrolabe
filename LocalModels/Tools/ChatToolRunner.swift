@@ -26,40 +26,59 @@ enum ChatToolRunner {
         update: (ChatToolActivity) -> Void
     ) async throws -> [LlamaMessage]? {
         let preferences = ChatToolPreferences.shared
-        let enabled = preferences.enabledTools
-        guard !enabled.isEmpty, !request.isEmpty, messages.last?.role == "user" else { return messages }
-        let explicitlyRequested = enabled.filter { tool in
-            let command = #"\b(?:use|call|run|execute|вызови|используй|запусти)\s+(?:the\s+)?`?\#(tool.rawValue)\b"#
-            return request.range(of: command, options: [.regularExpression, .caseInsensitive]) != nil
-        }
-        let tools = explicitlyRequested.count == 1 ? explicitlyRequested : enabled
-
-        let prompt = selectionPrompt(
-            tools: tools, preferences: preferences,
-            request: request, attachments: attachments
-        )
-        let response: String
-        do {
-            response = try await LlamaRuntime.shared.generateToolRequest(
-                modelURL: modelURL, message: prompt, grammar: grammar(for: tools)
+        guard !request.isEmpty, messages.last?.role == "user" else { return messages }
+        try Task.checkCancellation()
+        let call: Call
+        let taskRequest: String
+        switch ChatToolIntent.route(request: request, messages: messages, enabled: preferences.enabledTools) {
+        case .read(let url, let goal):
+            call = .fetch(url.absoluteString)
+            taskRequest = goal
+        case .unavailable(let tool):
+            update(ChatToolActivity(tool: tool, status: .failed, error: "Включи «\(tool.title)» в разделе «Инструменты»."))
+            return nil
+        case .missingAddress:
+            update(ChatToolActivity(tool: .fetchURL, status: .failed, error: "Пришли HTTPS-ссылку на страницу."))
+            return nil
+        case .classify(let tools):
+            guard !tools.isEmpty else { return messages }
+            let prompt = selectionPrompt(
+                tools: tools, preferences: preferences,
+                request: request, attachments: attachments
             )
-        } catch LlamaError.promptTooLong {
-            return withResult("Выбор инструмента не поместился в контекст.", messages: messages)
-        }
-
-        guard let call = try? JSONDecoder().decode(Call.self, from: Data(response.utf8)) else {
-            return withResult("Модель не завершила запрос к инструменту.", messages: messages)
+            let response: String
+            do {
+                response = try await LlamaRuntime.shared.generateToolRequest(
+                    modelURL: modelURL, message: prompt, grammar: grammar(for: tools)
+                )
+            } catch LlamaError.promptTooLong {
+                return withResult("Выбор инструмента не поместился в контекст.", messages: messages)
+            }
+            guard let selected = try? JSONDecoder().decode(Call.self, from: Data(response.utf8)) else {
+                return withResult("Модель не завершила запрос к инструменту.", messages: messages)
+            }
+            guard let selectedTool = selected.tool, tools.contains(selectedTool) else { return messages }
+            if case .fetch(let suggested) = selected {
+                guard let url = WebPageNavigation.startingAddress(suggested: suggested, request: request) else {
+                    return messages
+                }
+                call = .fetch(url)
+            } else {
+                call = selected
+            }
+            taskRequest = request
         }
         guard let tool = call.tool else { return messages }
         try Task.checkCancellation()
-        guard tools.contains(tool), preferences.isEnabled(tool) else {
-            return withResult("Инструмент \(tool.rawValue) выключен.", messages: messages)
+        guard preferences.isEnabled(tool) else {
+            update(ChatToolActivity(tool: tool, status: .failed, error: "Включи «\(tool.title)» в разделе «Инструменты»."))
+            return nil
         }
 
         update(ChatToolActivity(tool: tool, status: .running))
         do {
             let output = try await run(
-                call, modelURL: modelURL, request: request, attachments: attachments, update: update
+                call, modelURL: modelURL, request: taskRequest, attachments: attachments, update: update
             )
             try Task.checkCancellation()
             switch output {
@@ -71,9 +90,8 @@ enum ChatToolRunner {
                 update(ChatToolActivity(tool: tool, status: .completed, searchURL: url))
                 return nil
             case .web(let reading):
-                let result = excerpt(reading.evidence, limit: 7600)
-                update(ChatToolActivity(tool: tool, status: .completed, output: result, sources: reading.sources))
-                return withResult(result, from: tool, messages: messages)
+                update(ChatToolActivity(tool: tool, status: .completed, output: reading.output, sources: reading.sources))
+                return withResult(reading.evidence, from: tool, messages: messages, userRequest: taskRequest)
             }
         } catch {
             try Task.checkCancellation()
@@ -153,7 +171,7 @@ enum ChatToolRunner {
             return .searchURL(try WebChatTools.googleSearchURL(query: query))
         case .fetch(let url):
             let reading = try await WebPageNavigation.read(
-                start: WebPageNavigation.startingAddress(suggested: url, request: request),
+                start: url,
                 request: request,
                 canContinue: { ChatToolPreferences.shared.isEnabled(.fetchURL) },
                 progress: { sources in
@@ -167,7 +185,7 @@ enum ChatToolRunner {
     }
 
     private static func withResult(
-        _ text: String, from tool: ChatTool? = nil, messages: [LlamaMessage]
+        _ text: String, from tool: ChatTool? = nil, messages: [LlamaMessage], userRequest: String? = nil
     ) -> [LlamaMessage] {
         guard let request = messages.last else { return messages }
         let sourceInstruction = tool == .fetchURL
@@ -179,7 +197,7 @@ enum ChatToolRunner {
             \(sourceInstruction)
 
             User request:
-            \(request.content)
+            \(userRequest ?? request.content)
             """
         } else {
             """
@@ -190,7 +208,7 @@ enum ChatToolRunner {
             """
         }
         let results = tool.map {
-            [LlamaMessage.Attachment(name: $0.rawValue, text: text, isToolResult: true)]
+            [LlamaMessage.Attachment(name: $0.rawValue, text: text, isToolResult: true, usesFullContext: $0 == .fetchURL)]
         } ?? []
         let enriched = LlamaMessage(
             role: request.role, content: content, attachments: request.attachments + results

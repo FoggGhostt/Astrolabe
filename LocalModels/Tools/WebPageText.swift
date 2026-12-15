@@ -27,11 +27,10 @@ enum WebPageText {
         }
     }
 
-    static func plain(_ source: String, url: URL, isTruncated: Bool) -> WebPage {
+    static func plain(_ source: String, url: URL) -> WebPage {
         let blocks = normalize(source).split(separator: "\n").map(String.init)
         return WebPage(
-            url: url, title: "", links: [],
-            sections: blocks.isEmpty ? [] : [.init(blocks: blocks)], isTruncated: isTruncated
+            url: url, title: "", links: [], sections: blocks.isEmpty ? [] : [.init(blocks: blocks)]
         )
     }
 
@@ -40,8 +39,8 @@ enum WebPageText {
         return decoded.replacingOccurrences(of: "_", with: " ").lowercased().precomposedStringWithCanonicalMapping
     }
 
-    static func html(_ source: String, url: URL, isTruncated: Bool) -> WebPage {
-        guard let tokens else { return plain("", url: url, isTruncated: isTruncated) }
+    static func html(_ source: String, url: URL) -> WebPage {
+        guard let tokens else { return plain("", url: url) }
         let input = source as NSString
         let range = NSRange(location: 0, length: input.length)
         var title = ""
@@ -138,8 +137,7 @@ enum WebPageText {
         var seen = Set<URL>()
         let links = chosen.links.filter { seen.insert($0.url).inserted }
         return WebPage(
-            url: url, title: String(normalize(decodeEntities(title)).prefix(200)), links: links,
-            sections: chosen.sections, isTruncated: isTruncated
+            url: url, title: normalize(decodeEntities(title)), links: links, sections: chosen.sections
         )
     }
 
@@ -236,7 +234,7 @@ enum WebPageText {
             guard let link = activeLink else { return }
             let text = normalize(decodeEntities(link.text))
             let label = text.isEmpty ? normalize(link.title ?? "") : text
-            if !label.isEmpty { blockLinks.append((link.url, String(label.prefix(240)))) }
+            if !label.isEmpty { blockLinks.append((link.url, label)) }
             activeLink = nil
         }
 
@@ -263,7 +261,7 @@ enum WebPageText {
 
         private mutating func saveLinks(context: String) {
             guard !blockLinks.isEmpty else { return }
-            links += blockLinks.map { WebPageLink(label: $0.label, url: $0.url, context: String(context.prefix(420))) }
+            links += blockLinks.map { WebPageLink(label: $0.label, url: $0.url, context: context) }
             blockLinks.removeAll(keepingCapacity: true)
         }
     }
