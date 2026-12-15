@@ -202,8 +202,11 @@ final class ChatStore: ObservableObject {
             if text.isEmpty, let activity = message.toolActivity, let error = activity.error {
                 text = "Ошибка инструмента \(activity.tool.rawValue): \(error)"
             }
+            if text.isEmpty, let url = message.toolActivity?.searchURL {
+                text = "Подготовлена ссылка на поиск Google: \(url.absoluteString)"
+            }
             let attachments = message.attachments.map {
-                LlamaMessage.Attachment(name: $0.name, text: $0.extractedText)
+                LlamaMessage.Attachment(name: $0.name, text: $0.extractedText, wasTruncated: $0.wasTextTruncated == true)
             }
             guard !attachments.isEmpty || text.contains(where: { !$0.isWhitespace }) else { continue }
             let role = message.role.rawValue

@@ -21,6 +21,17 @@ struct ChatAttachment: Codable, Equatable, Identifiable, Sendable {
     fileprivate let fileExtension: String
 
     var fileURL: URL { ChatAttachmentLibrary.fileURL(for: id, fileExtension: fileExtension) }
+
+    var isPythonReadable: Bool {
+        switch kind {
+        case .document:
+            ChatAttachmentLibrary.documentTextFormat(for: fileExtension) != nil || extractedText?.isEmpty == false
+        case .image:
+            extractedText?.isEmpty == false
+        case .video, .audio:
+            false
+        }
+    }
 }
 
 actor ChatAttachmentLibrary {
@@ -38,6 +49,12 @@ actor ChatAttachmentLibrary {
 
     static func importPhoto(jpegData: Data, name: String = "Фото.jpg") async throws -> ChatAttachment {
         try await shared.savePhoto(jpegData, name: name)
+    }
+
+    static func pythonInput(for attachment: ChatAttachment) async throws -> String? {
+        let input = try await shared.readPythonInput(for: attachment)
+        try Task.checkCancellation()
+        return input
     }
 
     static func remove(_ attachment: ChatAttachment) async {
@@ -161,20 +178,68 @@ actor ChatAttachmentLibrary {
         return nil
     }
 
+    fileprivate enum DocumentTextFormat {
+        case pdf
+        case plainText
+    }
+
+    fileprivate static func documentTextFormat(
+        for fileExtension: String, types: [UTType] = []
+    ) -> DocumentTextFormat? {
+        let extensionType = fileExtension.isEmpty ? nil : UTType(filenameExtension: fileExtension)
+        let knownTypes = types + [extensionType].compactMap { $0 }
+        if knownTypes.contains(where: { $0.conforms(to: .pdf) }) {
+            return .pdf
+        }
+        if plainTextExtensions.contains(fileExtension)
+            || knownTypes.contains(where: { $0.conforms(to: .text) && !$0.conforms(to: .rtf) }) {
+            return .plainText
+        }
+        return nil
+    }
+
+    private func readPythonInput(for attachment: ChatAttachment) throws -> String? {
+        try Task.checkCancellation()
+        if attachment.kind == .image, attachment.wasTextTruncated != true {
+            return attachment.extractedText
+        }
+        let url = attachment.fileURL
+        guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .contentTypeKey]),
+              values.isRegularFile == true, values.isSymbolicLink != true else { return nil }
+
+        switch attachment.kind {
+        case .document:
+            let types = [values.contentType].compactMap { $0 }
+            switch Self.documentTextFormat(for: attachment.fileExtension, types: types) {
+            case .pdf:
+                return try Self.readPDF(at: url, preview: false)?.content
+            case nil where attachment.extractedText?.isEmpty != false:
+                return nil
+            case .plainText, nil:
+                guard let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { return nil }
+                return Self.decodeText(data, isPrefix: false)
+            }
+        case .image:
+            return try Self.recognizeImageText(at: url, preview: false)?.content
+        case .video, .audio:
+            return nil
+        }
+    }
+
     private static func extractText(from url: URL, file: StoredFile, byteCount: Int64) throws -> TextExcerpt? {
         switch file.kind {
         case .image:
             return try recognizeImageText(at: url)
         case .document:
-            if file.types.contains(where: { $0.conforms(to: .pdf) }) {
+            switch documentTextFormat(for: file.fileExtension, types: file.types) {
+            case .pdf:
                 guard byteCount <= maximumPDFBytes else { return nil }
                 return try readPDF(at: url)
-            }
-            if plainTextExtensions.contains(file.fileExtension)
-                || file.types.contains(where: { $0.conforms(to: .text) && !$0.conforms(to: .rtf) }) {
+            case .plainText:
                 return readTextFile(at: url, byteCount: byteCount)
+            case nil:
+                return nil
             }
-            return nil
         case .video, .audio:
             return nil
         }
@@ -185,6 +250,13 @@ actor ChatAttachmentLibrary {
         defer { try? handle.close() }
         guard let data = try? handle.read(upToCount: maximumTextFileBytes) else { return nil }
         let isPrefix = byteCount > data.count
+        guard let source = decodeText(data, isPrefix: isPrefix) else { return nil }
+        var excerpt = TextExcerpt(wasTruncated: isPrefix)
+        excerpt.append(source)
+        return excerpt
+    }
+
+    private static func decodeText(_ data: Data, isPrefix: Bool) -> String? {
         let encoding: String.Encoding = data.starts(with: [0xFF, 0xFE]) || data.starts(with: [0xFE, 0xFF]) ? .utf16 : .utf8
         var source = String(data: data, encoding: encoding)
         if source == nil, isPrefix {
@@ -195,28 +267,28 @@ actor ChatAttachmentLibrary {
         }
         guard var source, !source.utf8.contains(0) else { return nil }
         if source.first == "\u{FEFF}" { source.removeFirst() }
-        var excerpt = TextExcerpt(wasTruncated: isPrefix)
-        excerpt.append(source)
-        return excerpt
+        return source
     }
 
-    private static func readPDF(at url: URL) throws -> TextExcerpt? {
+    private static func readPDF(at url: URL, preview: Bool = true) throws -> TextExcerpt? {
         guard let document = PDFDocument(url: url), !document.isLocked else { return nil }
-        var excerpt = TextExcerpt(wasTruncated: document.pageCount > maximumPDFPages)
-        for page in 0..<min(document.pageCount, maximumPDFPages) {
+        let pageCount = document.pageCount
+        let pagesToRead = preview ? min(pageCount, maximumPDFPages) : pageCount
+        var excerpt = TextExcerpt(wasTruncated: pagesToRead < pageCount, preview: preview)
+        for page in 0..<pagesToRead {
             try Task.checkCancellation()
-            if let text = document.page(at: page)?.string {
+            if let text = autoreleasepool(invoking: { document.page(at: page)?.string }) {
                 excerpt.append(text, separatingWith: "\n\n")
             }
             if excerpt.isFull {
-                if page + 1 < document.pageCount { excerpt.wasTruncated = true }
+                if page + 1 < pageCount { excerpt.wasTruncated = true }
                 break
             }
         }
         return excerpt
     }
 
-    private static func recognizeImageText(at url: URL) throws -> TextExcerpt? {
+    private static func recognizeImageText(at url: URL, preview: Bool = true) throws -> TextExcerpt? {
         let sourceOptions = [kCGImageSourceShouldCache: false] as CFDictionary
         let thumbnailOptions = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
@@ -236,9 +308,10 @@ actor ChatAttachmentLibrary {
             return nil
         }
 
-        var excerpt = TextExcerpt()
+        var excerpt = TextExcerpt(preview: preview)
         let observations = request.results ?? []
         for (index, observation) in observations.enumerated() {
+            try Task.checkCancellation()
             if let text = observation.topCandidates(1).first?.string {
                 excerpt.append(text, separatingWith: "\n")
             }
@@ -258,12 +331,13 @@ actor ChatAttachmentLibrary {
     }
 
     private struct TextExcerpt {
-        private static let maximumBytes = 24 * 1024
+        private let maximumBytes: Int?
         private var text = ""
         var wasTruncated: Bool
 
-        init(wasTruncated: Bool = false) {
+        init(wasTruncated: Bool = false, preview: Bool = true) {
             self.wasTruncated = wasTruncated
+            maximumBytes = preview ? 24 * 1024 : nil
         }
 
         var content: String? {
@@ -271,12 +345,17 @@ actor ChatAttachmentLibrary {
             return trimmed.isEmpty ? nil : trimmed
         }
 
-        var isFull: Bool { Self.maximumBytes - text.utf8.count < 4 }
+        var isFull: Bool { maximumBytes.map { $0 - text.utf8.count < 4 } ?? false }
 
         mutating func append(_ fragment: String, separatingWith separator: String = "") {
             guard !fragment.isEmpty else { return }
             let delimiter = text.isEmpty ? "" : separator
-            let available = Self.maximumBytes - text.utf8.count - delimiter.utf8.count
+            guard let maximumBytes else {
+                text.append(contentsOf: delimiter)
+                text.append(contentsOf: fragment)
+                return
+            }
+            let available = maximumBytes - text.utf8.count - delimiter.utf8.count
             guard available > 0 else {
                 wasTruncated = true
                 return

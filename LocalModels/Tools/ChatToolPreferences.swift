@@ -17,9 +17,9 @@ enum ChatTool: String, CaseIterable, Codable, Sendable {
     var defaultDescription: String {
         switch self {
         case .runPython:
-            "Выполняет код Python на устройстве для вычислений и обработки данных. Передай данные в input или укажи имя текстового вложения из этого чата в attachment. Данные доступны скрипту как input_data. Выведи результат через print(). Доступ к сети и файлам отсутствует."
+            "Выполняет код Python на устройстве для вычислений и обработки данных. Передай текст в input или укажи точное имя вложения из чата в attachment. Для текстового файла или PDF с текстовым слоем приложение прочитает сохранённый оригинал. Текст доступен скрипту как input_data. Выведи результат через print(). Доступ к сети и файлам устройства отсутствует."
         case .webSearch:
-            "Ищет актуальную информацию в интернете через Brave Search. Принимает поисковый запрос и возвращает заголовки, ссылки и короткие фрагменты результатов."
+            "Принимает поисковый запрос и предлагает пользователю открыть обычную выдачу Google. Пользователь выбирает нужную страницу в браузере."
         case .fetchURL:
             "Читает текст общедоступной веб-страницы по адресу HTTPS. Возвращает заголовок, итоговый адрес и фрагмент текста страницы."
         }
@@ -35,7 +35,6 @@ final class ChatToolPreferences: ObservableObject {
 
     @Published private var enabled: Set<ChatTool>
     @Published private var descriptions: [String: String]
-    @Published private(set) var braveAPIKey: String
 
     private let defaults: UserDefaults
 
@@ -43,7 +42,6 @@ final class ChatToolPreferences: ObservableObject {
         self.defaults = defaults
         enabled = Set((defaults.stringArray(forKey: Self.enabledKey) ?? []).compactMap(ChatTool.init(rawValue:)))
         descriptions = defaults.dictionary(forKey: Self.descriptionsKey) as? [String: String] ?? [:]
-        braveAPIKey = (try? BraveSearchCredential.load()) ?? ""
     }
 
     var enabledTools: [ChatTool] {
@@ -74,11 +72,5 @@ final class ChatToolPreferences: ObservableObject {
 
     func resetDescription(for tool: ChatTool) {
         setDescription(tool.defaultDescription, for: tool)
-    }
-
-    func setBraveAPIKey(_ key: String) throws {
-        let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
-        try BraveSearchCredential.save(trimmed.isEmpty ? nil : trimmed)
-        braveAPIKey = trimmed
     }
 }

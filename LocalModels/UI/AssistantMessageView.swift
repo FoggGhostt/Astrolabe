@@ -17,7 +17,9 @@ struct AssistantMessageView: View, Equatable {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             if let activity = message.toolActivity {
-                if let output = activity.output {
+                if let url = activity.searchURL {
+                    googleSearchLink(url)
+                } else if let output = activity.output {
                     DisclosureGroup {
                         Text(output)
                             .font(.caption.monospaced())
@@ -53,7 +55,8 @@ struct AssistantMessageView: View, Equatable {
                             Label("Скопировать ответ", systemImage: "doc.on.doc")
                         }
                     }
-            } else if reasoning == nil && isGenerating && message.toolActivity?.status != .running {
+            } else if reasoning == nil && isGenerating && message.toolActivity?.status != .running &&
+                        message.toolActivity?.searchURL == nil {
                 HStack(spacing: 8) {
                     ProgressView().tint(KonturTheme.accent)
                     Text("Подготовка ответа…")
@@ -61,6 +64,7 @@ struct AssistantMessageView: View, Equatable {
                 .font(.subheadline)
                 .foregroundStyle(KonturTheme.muted)
             } else if !isGenerating && message.reachedContextLimit != true &&
+                        message.toolActivity?.searchURL == nil &&
                         message.toolActivity?.status != .failed && message.toolActivity?.status != .cancelled {
                 Text("Финальный ответ не был сгенерирован.")
                     .font(.subheadline)
@@ -74,6 +78,23 @@ struct AssistantMessageView: View, Equatable {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func googleSearchLink(_ url: URL) -> some View {
+        let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "q" })?.value
+        return Link(destination: url) {
+            VStack(alignment: .leading, spacing: 4) {
+                Label("Открыть поиск в Google", systemImage: "magnifyingglass")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(KonturTheme.accent)
+                if let query {
+                    Text(query)
+                        .font(.caption)
+                        .foregroundStyle(KonturTheme.muted)
+                }
+            }
+        }
+        .accessibilityIdentifier("openGoogleSearchResults")
     }
 
     private func toolStatus(_ activity: ChatToolActivity) -> some View {

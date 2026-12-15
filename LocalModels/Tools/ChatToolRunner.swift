@@ -12,6 +12,7 @@ struct ChatToolActivity: Codable, Equatable {
     var status: Status
     var error: String?
     var output: String?
+    var searchURL: URL?
 }
 
 @MainActor
@@ -56,15 +57,29 @@ enum ChatToolRunner {
 
         update(ChatToolActivity(tool: tool, status: .running))
         do {
-            let output = try await run(call, attachments: attachments, apiKey: preferences.braveAPIKey)
+            let output = try await run(call, attachments: attachments)
             try Task.checkCancellation()
-            let result = output.isEmpty ? "Вызов завершён без вывода." : excerpt(output, limit: 4800)
-            update(ChatToolActivity(tool: tool, status: .completed, output: result))
-            return withResult(result, from: tool, messages: messages)
+            switch output {
+            case .text(let text):
+                let result = text.isEmpty ? "Вызов завершён без вывода." : excerpt(text, limit: 4800)
+                update(ChatToolActivity(tool: tool, status: .completed, output: result))
+                return withResult(result, from: tool, messages: messages)
+            case .searchURL(let url):
+                update(ChatToolActivity(tool: tool, status: .completed, searchURL: url))
+                return nil
+            }
         } catch {
             try Task.checkCancellation()
             update(ChatToolActivity(tool: tool, status: .failed, error: excerpt(error.localizedDescription, limit: 500)))
-            return nil
+            guard tool == .runPython, let turn = messages.last,
+                  turn.attachments.contains(where: { $0.text?.isEmpty == false }) else { return nil }
+            let content = """
+            Python завершился ошибкой. Ответь по доступному тексту приложенных файлов. Если доступен только фрагмент, укажи это. Если для ответа нужен полный текст, объясни, каких данных не хватает.
+
+            Запрос пользователя:
+            \(turn.content)
+            """
+            return Array(messages.dropLast()) + [LlamaMessage(role: turn.role, content: content, attachments: turn.attachments)]
         }
     }
 
@@ -79,7 +94,7 @@ enum ChatToolRunner {
         }.joined(separator: "\n\n")
         var context: [LlamaMessage.Attachment] = []
         if tools.contains(.runPython) {
-            let names = attachments.lazy.filter { $0.extractedText?.isEmpty == false }.prefix(8).map(\.name)
+            let names = attachments.lazy.filter(\.isPythonReadable).prefix(8).map(\.name)
             if !names.isEmpty {
                 context.append(.init(name: "Имена текстовых вложений, доступных Python", text: names.joined(separator: "\n")))
             }
@@ -90,6 +105,7 @@ enum ChatToolRunner {
             content: """
             Выбери один инструмент для последнего запроса пользователя. Верни только JSON указанного формата.
             Используй инструмент, когда пользователь явно просит об этом или когда ответ требует вычислений, чтения ссылки или свежих данных.
+            Для пересказа приложенного документа без явной просьбы запустить код выбери {"tool":"none"}. Python подходит для вычислений, поиска по всему тексту и другой обработки данных из файла.
             Если инструмент не нужен, верни {"tool":"none"}. Обычный ответ будет сгенерирован отдельно.
             Доступны только перечисленные ниже инструменты. Для сетевого инструмента передай только нужный поисковый запрос или ссылку из текущей задачи.
 
@@ -99,26 +115,30 @@ enum ChatToolRunner {
         )
     }
 
-    private static func run(_ call: Call, attachments: [ChatAttachment], apiKey: String) async throws -> String {
+    private enum Output {
+        case text(String)
+        case searchURL(URL)
+    }
+
+    private static func run(_ call: Call, attachments: [ChatAttachment]) async throws -> Output {
         switch call {
         case .none:
-            return ""
+            return .text("")
         case let .python(code, input, name):
             var data = input
             if let name {
                 guard input == nil else { throw InputError.conflictingInputs }
                 guard let attachment = attachments.first(where: { $0.name == name }),
-                      let text = attachment.extractedText, !text.isEmpty else { throw InputError.attachmentUnavailable }
-                guard attachment.wasTextTruncated != true, text.utf8.count <= PythonTool.maximumInputBytes else {
-                    throw InputError.attachmentTooLarge
+                      let text = try await ChatAttachmentLibrary.pythonInput(for: attachment) else {
+                    throw InputError.attachmentUnavailable
                 }
                 data = text
             }
-            return try await PythonTool.run(code: code, input: data)
+            return .text(try await PythonTool.run(code: code, input: data))
         case .search(let query):
-            return try await WebChatTools.search(query: query, apiKey: apiKey)
+            return .searchURL(try WebChatTools.googleSearchURL(query: query))
         case .fetch(let url):
-            return try await WebChatTools.fetch(url: url)
+            return .text(try await WebChatTools.fetch(url: url))
         }
     }
 
@@ -212,13 +232,11 @@ enum ChatToolRunner {
     private enum InputError: LocalizedError {
         case conflictingInputs
         case attachmentUnavailable
-        case attachmentTooLarge
 
         var errorDescription: String? {
             switch self {
             case .conflictingInputs: "Укажи либо входные данные, либо одно вложение."
-            case .attachmentUnavailable: "В чате нет доступного текста вложения с таким именем."
-            case .attachmentTooLarge: "Текст вложения превышает доступный Python объём в 16 КиБ или был сокращён при импорте."
+            case .attachmentUnavailable: "Не удалось получить текст вложения. Проверь имя файла и наличие текстового слоя в PDF."
             }
         }
     }

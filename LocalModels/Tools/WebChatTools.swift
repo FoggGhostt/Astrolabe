@@ -1,113 +1,24 @@
 import Darwin
 import Foundation
-import Security
-
-enum BraveSearchCredential {
-    static func load() throws -> String? {
-        var attributes = query
-        attributes[kSecReturnData as String] = true
-        attributes[kSecMatchLimit as String] = kSecMatchLimitOne
-        var result: CFTypeRef?
-        let status = SecItemCopyMatching(attributes as CFDictionary, &result)
-        if status == errSecItemNotFound { return nil }
-        try check(status)
-        guard let data = result as? Data, let key = String(data: data, encoding: .utf8) else {
-            throw WebChatToolError.credential
-        }
-        return key
-    }
-
-    static func save(_ key: String?) throws {
-        let value = key?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if value.isEmpty {
-            let status = SecItemDelete(query as CFDictionary)
-            if status != errSecItemNotFound { try check(status) }
-            return
-        }
-
-        guard isValid(value) else { throw WebChatToolError.invalidSearchKey }
-        let data = Data(value.utf8)
-        let changes = [kSecValueData as String: data]
-        let status = SecItemUpdate(query as CFDictionary, changes as CFDictionary)
-        if status == errSecItemNotFound {
-            var attributes = query
-            attributes[kSecValueData as String] = data
-            attributes[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
-            try check(SecItemAdd(attributes as CFDictionary, nil))
-        } else {
-            try check(status)
-        }
-    }
-
-    fileprivate static func isValid(_ key: String) -> Bool {
-        !key.isEmpty && key.utf8.count <= 512 && key.utf8.allSatisfy { (33...126).contains($0) }
-    }
-
-    private static var query: [String: Any] {
-        [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: "dev.kontur.localmodels.braveSearch",
-            kSecAttrAccount as String: "apiKey"
-        ]
-    }
-
-    private static func check(_ status: OSStatus) throws {
-        guard status == errSecSuccess else { throw WebChatToolError.credential }
-    }
-}
 
 enum WebChatTools {
-    private static let resultCount = 5
     private static let maximumResponseBytes = 768 * 1024
     private static let maximumPageCharacters = 5_000
     private static let maximumRedirects = 4
 
-    static func search(query: String, apiKey: String) async throws -> String {
+    static func googleSearchURL(query: String) throws -> URL {
         let query = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty, query.utf8.count <= 800 else { throw WebChatToolError.invalidQuery }
-        guard BraveSearchCredential.isValid(apiKey) else { throw WebChatToolError.invalidSearchKey }
 
         var endpoint = URLComponents()
         endpoint.scheme = "https"
-        endpoint.host = "api.search.brave.com"
-        endpoint.path = "/res/v1/web/search"
-        endpoint.queryItems = [
-            URLQueryItem(name: "q", value: query),
-            URLQueryItem(name: "count", value: String(resultCount)),
-            URLQueryItem(name: "text_decorations", value: "false")
-        ]
+        endpoint.host = "www.google.com"
+        endpoint.path = "/search"
+        endpoint.queryItems = [URLQueryItem(name: "q", value: query)]
+        // Google decodes '+' as a space in search query parameters.
+        endpoint.percentEncodedQuery = endpoint.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
         guard let url = endpoint.url else { throw WebChatToolError.invalidQuery }
-        var request = URLRequest(url: url)
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
-        request.setValue(apiKey, forHTTPHeaderField: "X-Subscription-Token")
-
-        let session = makeSession()
-        defer { session.invalidateAndCancel() }
-        let (bytes, response) = try await session.bytes(for: request, delegate: NoRedirects())
-        let http = try requireHTTP(response)
-        switch http.statusCode {
-        case 401, 403: throw WebChatToolError.searchAuthorization
-        case 429: throw WebChatToolError.searchRateLimit
-        default: try requireSuccess(http)
-        }
-
-        let (data, truncated) = try await readPrefix(bytes)
-        guard !truncated else { throw WebChatToolError.searchResponse }
-        let results: [SearchResponse.Result]
-        do {
-            results = try JSONDecoder().decode(SearchResponse.self, from: data).web?.results ?? []
-        } catch {
-            throw WebChatToolError.searchResponse
-        }
-
-        let formatted = results.prefix(resultCount).compactMap { result -> String? in
-            guard let url = URL(string: result.url), ["https", "http"].contains(url.scheme?.lowercased() ?? ""),
-                  url.host() != nil, url.user() == nil, url.password() == nil else { return nil }
-            let title = WebPageText.inline(result.title, limit: 180)
-            let details = WebPageText.inline(result.description ?? "", limit: 400)
-            return [title, url.absoluteString, details].filter { !$0.isEmpty }.joined(separator: "\n")
-        }
-        return formatted.isEmpty ? "По запросу ничего не найдено." : formatted.joined(separator: "\n\n")
+        return url
     }
 
     static func fetch(url: String) async throws -> String {
@@ -195,20 +106,6 @@ enum WebChatTools {
         func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                         newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
             completionHandler(nil)
-        }
-    }
-
-    private struct SearchResponse: Decodable {
-        let web: WebResults?
-
-        struct WebResults: Decodable {
-            let results: [Result]
-        }
-
-        struct Result: Decodable {
-            let title: String
-            let url: String
-            let description: String?
         }
     }
 }
@@ -314,10 +211,6 @@ private enum WebPageText {
         }
     }
 
-    static func inline(_ text: String, limit: Int) -> String {
-        String(normalize(html(text).body).split(whereSeparator: \.isWhitespace).joined(separator: " ").prefix(limit))
-    }
-
     static func normalize(_ text: String) -> String {
         let lines = text.split(whereSeparator: \.isNewline).map { line in
             let clean = String(line.unicodeScalars.filter { $0 == "\t" || !CharacterSet.controlCharacters.contains($0) })
@@ -404,18 +297,13 @@ private enum WebPageText {
 }
 
 private enum WebChatToolError: LocalizedError {
-    case credential, invalidSearchKey, invalidQuery, searchAuthorization, searchRateLimit, searchResponse
+    case invalidQuery
     case invalidURL, nonPublicURL, hostLookup, invalidResponse, redirect, unsupportedContent, emptyPage
     case httpStatus(Int)
 
     var errorDescription: String? {
         switch self {
-        case .credential: "Не удалось получить или сохранить ключ Brave Search в Связке ключей."
-        case .invalidSearchKey: "Укажите действующий API-ключ Brave Search в разделе «Инструменты»."
         case .invalidQuery: "Введите непустой и короткий запрос для поиска."
-        case .searchAuthorization: "Brave Search отклонил API-ключ. Проверьте ключ и доступ к API."
-        case .searchRateLimit: "Достигнут лимит запросов Brave Search."
-        case .searchResponse: "Не удалось прочитать результаты Brave Search."
         case .invalidURL: "Укажите общедоступную ссылку HTTPS без имени пользователя, пароля и нестандартного порта."
         case .nonPublicURL: "Инструмент открывает ссылки только на общедоступные сайты."
         case .hostLookup: "Не удалось найти адрес сайта. Проверьте ссылку и подключение к интернету."

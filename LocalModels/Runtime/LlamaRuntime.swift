@@ -8,11 +8,13 @@ struct LlamaMessage: Sendable {
         let name: String
         let text: String?
         let isToolResult: Bool
+        let wasTruncated: Bool
 
-        init(name: String, text: String?, isToolResult: Bool = false) {
+        init(name: String, text: String?, isToolResult: Bool = false, wasTruncated: Bool = false) {
             self.name = name
             self.text = text
             self.isToolResult = isToolResult
+            self.wasTruncated = wasTruncated
         }
     }
 
@@ -494,7 +496,7 @@ final class LlamaRuntime: @unchecked Sendable {
                 guard !excerpt.isEmpty else {
                     return "Вложение «\(name)»: текст не помещается в отведённый контекст."
                 }
-                let header = prefix.utf8.count < text.utf8.count
+                let header = attachment.wasTruncated || prefix.utf8.count < text.utf8.count
                     ? "Сокращённый фрагмент из вложения" : "Фрагмент из вложения"
                 let literal = attachmentLiteral(excerpt, vocabulary: vocabulary)
                 return "\(header) «\(name)»:\n\(literal)\nКонец фрагмента."

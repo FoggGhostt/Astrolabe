@@ -4,14 +4,11 @@ import WebKit
 
 @MainActor
 enum PythonTool {
-    static let maximumInputBytes = 16_384
     private static let maximumOutputBytes = 8_192
     private static let executionTimeout: Duration = .seconds(15)
 
     static func run(code: String, input: String?) async throws -> String {
-        guard !code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              code.utf8.count <= maximumInputBytes,
-              (input?.utf8.count ?? 0) <= maximumInputBytes else {
+        guard !code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw Failure.invalidInput
         }
 
@@ -41,7 +38,7 @@ enum PythonTool {
         var errorDescription: String? {
             switch self {
             case .invalidInput:
-                "Нужен непустой код Python. Лимит кода и входных данных — по 16 КБ."
+                "Нужен непустой код Python."
             case .unavailable, .startupTimeout:
                 "Не удалось запустить локальную среду Python."
             case .timeout:
