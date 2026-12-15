@@ -2,8 +2,7 @@ import Darwin
 import Foundation
 
 enum WebChatTools {
-    private static let maximumResponseBytes = 768 * 1024
-    private static let maximumPageCharacters = 5_000
+    private static let maximumResponseBytes = 2 * 1024 * 1024
     private static let maximumRedirects = 4
 
     static func googleSearchURL(query: String) throws -> URL {
@@ -22,6 +21,10 @@ enum WebChatTools {
     }
 
     static func fetch(url: String) async throws -> String {
+        try await fetchPage(url: url).excerpt()
+    }
+
+    static func fetchPage(url: String) async throws -> WebPage {
         let initialValue = url.trimmingCharacters(in: .whitespacesAndNewlines)
         guard initialValue.utf8.count <= 2_048, let initialURL = URL(string: initialValue) else {
             throw WebChatToolError.invalidURL
@@ -44,7 +47,13 @@ enum WebChatTools {
                       let next = URL(string: location, relativeTo: destination)?.absoluteURL else {
                     throw WebChatToolError.redirect
                 }
-                destination = next
+                if next.fragment == nil, let fragment = destination.fragment,
+                   var components = URLComponents(url: next, resolvingAgainstBaseURL: true) {
+                    components.fragment = fragment
+                    destination = components.url ?? next
+                } else {
+                    destination = next
+                }
                 continue
             }
             try requireSuccess(http)
@@ -57,13 +66,11 @@ enum WebChatTools {
             }
             let (data, partialResponse) = try await readPrefix(bytes)
             let source = WebPageText.decode(data, encodingName: http.textEncodingName)
-            let page = isHTML ? WebPageText.html(source) : (title: "", body: source)
-            let body = WebPageText.normalize(page.body)
-            guard !body.isEmpty else { throw WebChatToolError.emptyPage }
-            let excerpt = String(body.prefix(maximumPageCharacters))
-            let truncated = partialResponse || excerpt.count < body.count
-            let header = [page.title, destination.absoluteString].filter { !$0.isEmpty }.joined(separator: "\n")
-            return header + "\n\n" + excerpt + (truncated ? "\n\n[Текст сокращён.]" : "")
+            let page = isHTML
+                ? WebPageText.html(source, url: destination, isTruncated: partialResponse)
+                : WebPageText.plain(source, url: destination, isTruncated: partialResponse)
+            guard page.hasContent else { throw WebChatToolError.emptyPage }
+            return page
         }
         throw WebChatToolError.redirect
     }
@@ -186,113 +193,6 @@ private enum PublicWebAddress {
         default:
             return true
         }
-    }
-}
-
-private enum WebPageText {
-    private static let tokens = try? NSRegularExpression(
-        pattern: #"(?is)<!--.*?(?:-->|$)|<![^>]*>|<(\/?)([a-z][a-z0-9:-]*)(?:"[^"]*"|'[^']*'|[^'"<>])*>"#
-    )
-    private static let entities = try? NSRegularExpression(pattern: #"&(#x[\da-fA-F]+|#\d+|[A-Za-z][A-Za-z0-9]+);"#)
-    private static let hiddenTags: Set<String> = ["script", "style", "noscript", "template", "nav", "svg", "iframe", "form", "footer", "aside"]
-    private static let blockTags: Set<String> = ["p", "div", "section", "main", "article", "br", "hr", "blockquote", "pre", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6"]
-    private static let namedEntities: [String: String] = [
-        "amp": "&", "lt": "<", "gt": ">", "quot": "\"", "apos": "'", "nbsp": " ", "ensp": " ", "thinsp": " ",
-        "ndash": "–", "mdash": "—", "hellip": "…", "lsquo": "‘", "rsquo": "’", "ldquo": "“", "rdquo": "”",
-        "laquo": "«", "raquo": "»", "middot": "·", "copy": "©", "reg": "®", "bull": "•", "euro": "€"
-    ]
-
-    static func decode(_ data: Data, encodingName: String?) -> String {
-        switch encodingName?.lowercased() {
-        case "windows-1251", "cp1251": return String(data: data, encoding: .windowsCP1251) ?? ""
-        case "windows-1252", "iso-8859-1": return String(data: data, encoding: .windowsCP1252) ?? ""
-        case "utf-16": return String(data: data, encoding: .utf16) ?? ""
-        default: return String(decoding: data, as: UTF8.self)
-        }
-    }
-
-    static func normalize(_ text: String) -> String {
-        let lines = text.split(whereSeparator: \.isNewline).map { line in
-            let clean = String(line.unicodeScalars.filter { $0 == "\t" || !CharacterSet.controlCharacters.contains($0) })
-            return clean.split(whereSeparator: \.isWhitespace).joined(separator: " ")
-        }
-        return lines.filter { !$0.isEmpty }.joined(separator: "\n")
-    }
-
-    static func html(_ source: String) -> (title: String, body: String) {
-        guard let tokens else { return ("", source) }
-        let source = source as NSString
-        var title = ""
-        var body = ""
-        var main = ""
-        var hidden: [String] = []
-        var insideHead = false
-        var insideTitle = false
-        var insideMain = 0
-        var cursor = 0
-
-        func append(_ text: String) {
-            if insideTitle { title += text }
-            if !insideHead && !insideTitle && hidden.isEmpty {
-                body += text
-                if insideMain > 0 { main += text }
-            }
-        }
-
-        tokens.enumerateMatches(in: source as String, range: NSRange(location: 0, length: source.length)) { match, _, _ in
-            guard let match else { return }
-            append(source.substring(with: NSRange(location: cursor, length: match.range.location - cursor)))
-            cursor = NSMaxRange(match.range)
-            guard match.range(at: 2).location != NSNotFound else { return }
-
-            let tag = source.substring(with: match.range(at: 2)).lowercased()
-            let closing = match.range(at: 1).length > 0
-            if let parent = hidden.last {
-                if tag == parent {
-                    if closing { hidden.removeLast() } else if parent != "script" && parent != "style" { hidden.append(tag) }
-                }
-                return
-            }
-            switch tag {
-            case "head": insideHead = !closing
-            case "title": insideTitle = !closing
-            case "main", "article":
-                if !closing { insideMain += 1 }
-                append("\n")
-                if closing { insideMain = max(0, insideMain - 1) }
-            case "td", "th": append(" ")
-            default:
-                if !closing && hiddenTags.contains(tag) { hidden.append(tag) }
-                if blockTags.contains(tag) { append("\n") }
-            }
-        }
-        append(source.substring(from: cursor))
-        let primary = main.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? body : main
-        return (String(normalize(decodeEntities(title)).prefix(200)), decodeEntities(primary))
-    }
-
-    private static func decodeEntities(_ text: String) -> String {
-        guard let entities, text.contains("&") else { return text }
-        let source = text as NSString
-        let range = NSRange(location: 0, length: source.length)
-        var result = ""
-        var cursor = 0
-        for match in entities.matches(in: text, range: range) {
-            result += source.substring(with: NSRange(location: cursor, length: match.range.location - cursor))
-            let entity = source.substring(with: match.range(at: 1))
-            let scalar: UnicodeScalar?
-            if entity.hasPrefix("#x") {
-                scalar = UInt32(entity.dropFirst(2), radix: 16).flatMap(UnicodeScalar.init)
-            } else if entity.hasPrefix("#") {
-                scalar = UInt32(entity.dropFirst()).flatMap(UnicodeScalar.init)
-            } else {
-                scalar = nil
-            }
-            result += scalar.map(String.init) ?? namedEntities[entity] ?? source.substring(with: match.range)
-            cursor = NSMaxRange(match.range)
-        }
-        result += source.substring(from: cursor)
-        return result
     }
 }
 

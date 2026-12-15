@@ -21,6 +21,12 @@ struct AssistantMessageView: View, Equatable {
                     googleSearchLink(url)
                 } else if let output = activity.output {
                     DisclosureGroup {
+                        if let sources = activity.sources, !sources.isEmpty {
+                            ForEach(sources, id: \.self) { source in
+                                Link(source.absoluteString.removingPercentEncoding ?? source.absoluteString, destination: source)
+                                    .font(.caption)
+                            }
+                        }
                         Text(output)
                             .font(.caption.monospaced())
                             .textSelection(.enabled)
@@ -99,7 +105,7 @@ struct AssistantMessageView: View, Equatable {
 
     private func toolStatus(_ activity: ChatToolActivity) -> some View {
         let status: String = switch activity.status {
-        case .running: "Выполняется…"
+        case .running: activity.sources?.isEmpty == false ? "Читаю ссылки…" : "Выполняется…"
         case .completed: "Готово"
         case .failed: "Ошибка"
         case .cancelled: "Отменено"
