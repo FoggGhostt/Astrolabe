@@ -1,2 +1,5 @@
 /llama.xcframework/
 /.llama-build-id
+/PyodideRuntime/
+/.pyodide-version
+/.pyodide-build.*/

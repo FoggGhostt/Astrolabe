@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="ru">
+<head>
+    <meta charset="utf-8">
+    <meta http-equiv="Content-Security-Policy"
+          content="default-src 'none'; script-src 'nonce-astrolabe-python' 'wasm-unsafe-eval' blob:; worker-src blob:; connect-src 'none'; base-uri 'none'; form-action 'none'">
+    <title>Python</title>
+</head>
+<body>
+<script nonce="astrolabe-python">
+"use strict";
+
+const assets = new Map();
+const urls = [];
+let worker = null;
+
+function installAsset(name, base64) {
+    const raw = atob(base64);
+    const bytes = new Uint8Array(raw.length);
+    for (let index = 0; index < raw.length; index += 1) bytes[index] = raw.charCodeAt(index);
+    if (name.endsWith(".json") || name.endsWith(".mjs")) {
+        assets.set(name, new TextDecoder().decode(bytes));
+    } else {
+        assets.set(name, bytes.buffer);
+    }
+}
+
+function stopPython() {
+    worker?.terminate();
+    worker = null;
+    urls.forEach(url => URL.revokeObjectURL(url));
+    urls.length = 0;
+    assets.clear();
+}
+
+function deliver(result) {
+    stopPython();
+    window.webkit.messageHandlers.pythonResult.postMessage(result);
+}
+
+function startPython(code, input, maxOutputBytes) {
+    // A module worker's separate blob imports are blocked from file: origins in WebKit.
+    // Place both pinned ESM files in the same worker without evaluating arbitrary strings.
+    const runtime = assets.get("pyodide.mjs");
+    const entry = runtime.match(/export\{([\w$]+) as loadPyodide,/)[1];
+    const core = assets.get("pyodide.asm.mjs");
+    const factory = core.match(/export default ([\w$]+);\s*$/)[1];
+    const url = URL.createObjectURL(new Blob(
+        [runtime, "\n", core, "\n(" + pythonWorker.toString() + ")(" + entry + "," + factory + ");"],
+        {type: "text/javascript"}
+    ));
+    urls.push(url);
+    worker = new Worker(url, {type: "module"});
+    worker.onmessage = ({data}) => {
+        if (data.kind === "prepared") {
+            window.webkit.messageHandlers.pythonResult.postMessage(data);
+        } else {
+            deliver(data);
+        }
+    };
+    worker.onerror = () => deliver({kind: "unavailable"});
+    const wasm = assets.get("pyodide.asm.wasm");
+    const standardLibrary = assets.get("python_stdlib.zip");
+    worker.postMessage({
+        code, input, maxOutputBytes, wasm, standardLibrary, lock: assets.get("pyodide-lock.json"),
+    }, [wasm, standardLibrary]);
+    assets.clear();
+}
+
+function runPreparedPython() {
+    worker?.postMessage({run: true});
+}
+
+// Runs in a fresh worker. The worker has no DOM or WebKit message handlers.
+function pythonWorker(loadPyodide, createPyodideModule) {
+    "use strict";
+    const send = globalThis.postMessage.bind(globalThis);
+    const encoder = new TextEncoder();
+    const indexURL = "https://astrolabe.invalid/python/";
+    const instantiate = WebAssembly.instantiate.bind(WebAssembly);
+    // Both binary assets are already in memory. WebKit's streaming API expects
+    // an actual network response and can stall on synthetic response bodies.
+    WebAssembly.instantiateStreaming = async (response, imports) =>
+        instantiate(await (await response).arrayBuffer(), imports);
+
+    globalThis.onmessage = async ({data}) => {
+        globalThis.onmessage = null;
+        const {code, input, maxOutputBytes, wasm, standardLibrary, lock} = data;
+        const files = new Map([
+            [indexURL + "pyodide.asm.wasm", wasm],
+            [indexURL + "python_stdlib.zip", standardLibrary],
+        ]);
+        Object.defineProperty(globalThis, "fetch", {
+            value: resource => {
+                const file = files.get(resource instanceof Request ? resource.url : String(resource));
+                if (!file) return Promise.reject(new TypeError("Network access is disabled"));
+                return Promise.resolve({ok: true, arrayBuffer: async () => file});
+            },
+        });
+
+        let runtime;
+        try {
+            runtime = await loadPyodide({
+                indexURL,
+                createPyodideModule,
+                lockFileContents: lock,
+                jsglobals: Object.freeze(Object.create(null)),
+                convertNullToNone: true,
+                enableRunUntilComplete: false,
+                stdin: () => null,
+            });
+        } catch {
+            send({kind: "unavailable"});
+            return;
+        } finally {
+            files.clear();
+        }
+
+        for (const name of [
+            "XMLHttpRequest", "WebSocket", "EventSource", "WebTransport", "RTCPeerConnection",
+            "Worker", "SharedWorker", "BroadcastChannel", "importScripts", "indexedDB", "caches",
+            "showOpenFilePicker", "showSaveFilePicker", "showDirectoryPicker",
+        ]) {
+            Object.defineProperty(globalThis, name, {value: undefined, writable: false, configurable: false});
+        }
+
+        const output = new Uint8Array(maxOutputBytes);
+        let used = 0;
+        let truncated = false;
+        function write(bytes) {
+            const count = Math.min(maxOutputBytes - used, bytes.length);
+            output.set(bytes.subarray(0, count), used);
+            used += count;
+            truncated ||= count < bytes.length;
+            return bytes.length;
+        }
+
+        function outputText() {
+            const notice = "\n[Вывод сокращён.]";
+            const end = truncated ? maxOutputBytes - encoder.encode(notice).length : used;
+            const text = new TextDecoder().decode(output.subarray(0, end), {stream: truncated});
+            return truncated ? text + notice : text;
+        }
+
+        globalThis.onmessage = ({data}) => {
+            if (data?.run !== true) return;
+            globalThis.onmessage = null;
+            try {
+                runtime.setStdout({write});
+                runtime.setStderr({write});
+                const globals = runtime.toPy({input_data: input});
+                try {
+                    runtime.runPython(code, {globals, filename: "<astrolabe-python>"});
+                } finally {
+                    globals.destroy();
+                }
+                send({kind: "result", output: outputText() || "Python завершился без вывода."});
+            } catch (error) {
+                const message = new Uint8Array(maxOutputBytes);
+                const {written} = encoder.encodeInto(String(error?.message ?? error), message);
+                send({
+                    kind: "error",
+                    output: outputText(),
+                    error: new TextDecoder().decode(message.subarray(0, written)),
+                });
+            }
+        };
+        send({kind: "prepared"});
+    };
+}
+
+window.webkit.messageHandlers.pythonResult.postMessage({kind: "ready"});
+</script>
+</body>
+</html>

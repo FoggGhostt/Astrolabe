@@ -25,6 +25,7 @@ struct KonturRootView: View {
     private enum Sheet: String, Identifiable {
         case models
         case catalog
+        case tools
         case settings
 
         var id: String { rawValue }
@@ -75,6 +76,8 @@ struct KonturRootView: View {
                     startsInCatalog: sheet == .catalog,
                     onSelect: { selectedModelID = $0.id }
                 )
+            case .tools:
+                ChatToolsView(preferences: .shared)
             case .settings:
                 SettingsView()
             }
@@ -421,6 +424,7 @@ struct KonturRootView: View {
                         onOpen: selectChat,
                         onDelete: deleteChat,
                         onModels: { present(.models) },
+                        onTools: { present(.tools) },
                         onSettings: { present(.settings) }
                     )
                     .frame(width: min(350, geometry.size.width * 0.86))

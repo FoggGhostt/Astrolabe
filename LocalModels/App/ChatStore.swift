@@ -12,12 +12,13 @@ struct ChatMessage: Codable, Equatable, Identifiable {
     var text: String
     var reasoning: String?
     var reachedContextLimit: Bool?
+    var toolActivity: ChatToolActivity?
     private let storedAttachments: [ChatAttachment]?
 
     var attachments: [ChatAttachment] { storedAttachments ?? [] }
 
     private enum CodingKeys: String, CodingKey {
-        case id, role, text, reasoning, reachedContextLimit
+        case id, role, text, reasoning, reachedContextLimit, toolActivity
         case storedAttachments = "attachments"
     }
 
@@ -114,6 +115,7 @@ final class ChatStore: ObservableObject {
         guard let modelURL else { return true }
 
         let input = modelInput(summarizeAttachmentIn: prompt.isEmpty ? message.id : nil)
+        let toolAttachments = messages.reversed().flatMap(\.attachments)
         let reply = ChatMessage(.assistant, text: "")
         messages.append(reply)
 
@@ -121,9 +123,21 @@ final class ChatStore: ObservableObject {
         generationID = reply.id
         generation = Task {
             do {
+                let replyInput = try await ChatToolRunner.prepareReply(
+                    modelURL: modelURL, messages: input, request: prompt, attachments: toolAttachments
+                ) { activity in
+                    if generationID == reply.id, let last = messages.indices.last, messages[last].id == reply.id {
+                        messages[last].toolActivity = activity
+                    }
+                }
+                try Task.checkCancellation()
+                guard let replyInput else {
+                    finish(reply.id)
+                    return
+                }
                 for try await delta in LlamaRuntime.shared.generateDeltas(
                     modelURL: modelURL,
-                    messages: input
+                    messages: replyInput
                 ) {
                     try Task.checkCancellation()
                     buffer(delta, for: reply.id)
@@ -182,9 +196,12 @@ final class ChatStore: ObservableObject {
     private func modelInput(summarizeAttachmentIn attachmentMessageID: UUID?) -> [LlamaMessage] {
         var turns: [LlamaMessage] = []
         for message in messages {
-            let text = attachmentMessageID == message.id
+            var text = attachmentMessageID == message.id
                 ? "Кратко опиши содержимое вложений, текст которых доступен."
                 : message.text
+            if text.isEmpty, let activity = message.toolActivity, let error = activity.error {
+                text = "Ошибка инструмента \(activity.tool.rawValue): \(error)"
+            }
             let attachments = message.attachments.map {
                 LlamaMessage.Attachment(name: $0.name, text: $0.extractedText)
             }
@@ -255,9 +272,14 @@ final class ChatStore: ObservableObject {
         generationID = nil
         generation = nil
         isGenerating = false
+        if let last = messages.indices.last, messages[last].id == id,
+           messages[last].toolActivity?.status == .running {
+            messages[last].toolActivity?.status = .cancelled
+        }
         var emptyReply = false
         if let last = messages.last, last.id == id,
            last.reachedContextLimit != true,
+           last.toolActivity == nil,
            !last.text.contains(where: { !$0.isWhitespace }),
            last.reasoning?.contains(where: { !$0.isWhitespace }) != true {
             messages.removeLast()

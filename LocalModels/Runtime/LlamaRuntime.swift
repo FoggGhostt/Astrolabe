@@ -7,6 +7,13 @@ struct LlamaMessage: Sendable {
     struct Attachment: Sendable {
         let name: String
         let text: String?
+        let isToolResult: Bool
+
+        init(name: String, text: String?, isToolResult: Bool = false) {
+            self.name = name
+            self.text = text
+            self.isToolResult = isToolResult
+        }
     }
 
     let role: String
@@ -98,12 +105,34 @@ final class LlamaRuntime: @unchecked Sendable {
         stream(modelURL: modelURL, messages: messages, maxTokens: nil, useGPU: useGPU, enableReasoning: enableReasoning) { $0 }
     }
 
+    func generateToolRequest(
+        modelURL: URL,
+        message: LlamaMessage,
+        grammar: String
+    ) async throws -> String {
+        let output = stream(
+            modelURL: modelURL, messages: [message], maxTokens: 1152, useGPU: true,
+            enableReasoning: false, grammar: grammar
+        ) { delta -> String? in
+            if case let .answer(text) = delta { return text }
+            return nil
+        }
+        var result = ""
+        for try await text in output {
+            try Task.checkCancellation()
+            result += text
+        }
+        try Task.checkCancellation()
+        return result
+    }
+
     private func stream<Output: Sendable>(
         modelURL: URL,
         messages: [LlamaMessage],
         maxTokens: Int?,
         useGPU: Bool,
         enableReasoning: Bool,
+        grammar: String? = nil,
         map: @escaping @Sendable (LlamaDelta) -> Output?
     ) -> AsyncThrowingStream<Output, Error> {
         let cancellation = GenerationCancellation()
@@ -120,6 +149,7 @@ final class LlamaRuntime: @unchecked Sendable {
                         maxTokens: maxTokens,
                         useGPU: useGPU,
                         enableReasoning: enableReasoning,
+                        grammar: grammar,
                         cancellation: cancellation
                     ) { delta in
                         if let output = map(delta), case .terminated = continuation.yield(output) {
@@ -140,6 +170,7 @@ final class LlamaRuntime: @unchecked Sendable {
         maxTokens: Int?,
         useGPU: Bool,
         enableReasoning: Bool,
+        grammar: String?,
         cancellation: GenerationCancellation,
         emit: (LlamaDelta) -> Void
     ) throws {
@@ -224,9 +255,15 @@ final class LlamaRuntime: @unchecked Sendable {
             throw LlamaError.contextCreation
         }
         defer { llama_sampler_free(sampler) }
+        if let grammar {
+            guard let grammarSampler = llama_sampler_init_grammar(vocabulary, grammar, "root") else {
+                throw LlamaError.generationFailed
+            }
+            llama_sampler_chain_add(sampler, grammarSampler)
+        }
         llama_sampler_chain_add(sampler, llama_sampler_init_top_k(40))
         llama_sampler_chain_add(sampler, llama_sampler_init_top_p(0.9, 1))
-        llama_sampler_chain_add(sampler, llama_sampler_init_temp(0.7))
+        llama_sampler_chain_add(sampler, llama_sampler_init_temp(grammar == nil ? 0.7 : 0.15))
         llama_sampler_chain_add(sampler, llama_sampler_init_dist(LLAMA_DEFAULT_SEED))
 
         for start in stride(from: 0, to: prompt.tokens.count, by: batchSize) {
@@ -238,7 +275,8 @@ final class LlamaRuntime: @unchecked Sendable {
         }
 
         var utf8 = TokenText()
-        var output = LlamaOutput(format: prompt.format, startsInReasoning: prompt.startsInReasoning)
+        let format: LlamaOutputFormat = grammar == nil ? prompt.format : .plain
+        var output = LlamaOutput(format: format, startsInReasoning: grammar == nil && prompt.startsInReasoning)
         let reasoningBudget = max(1, min(outputReserve, outputLimit) / (enableReasoning ? 2 : 4))
         var reasoningTokens = 0
         var generatedTokens = 0
@@ -246,7 +284,7 @@ final class LlamaRuntime: @unchecked Sendable {
             try cancellation.check()
             let token = llama_sampler_sample(sampler, context, -1)
             if llama_vocab_is_eog(vocabulary, token) { break }
-            let piece = try outputBytes(token, vocabulary: vocabulary, format: prompt.format)
+            let piece = try outputBytes(token, vocabulary: vocabulary, format: format)
             output.append(utf8.append(piece)).forEach(emit)
             let position = prompt.tokens.count + generatedTokens
             generatedTokens += 1
@@ -255,7 +293,7 @@ final class LlamaRuntime: @unchecked Sendable {
             var inputs = [token]
             if output.isReasoning {
                 reasoningTokens += 1
-                if reasoningTokens == reasoningBudget, let end = prompt.format.thinkingEnd {
+                if reasoningTokens == reasoningBudget, let end = format.thinkingEnd {
                     // Send the closing delimiter through the model's context so the remaining
                     // token budget is available for the answer.
                     let closing = try tokenize(end, vocabulary: vocabulary, parseSpecial: true, addSpecial: false)
@@ -427,11 +465,15 @@ final class LlamaRuntime: @unchecked Sendable {
     private func attachmentPrompt(
         in messages: [LlamaMessage], excerptByteBudget: Int, vocabulary: OpaquePointer
     ) -> [LlamaMessage] {
-        let attachmentCount = messages.reduce(0) { count, message in
-            let excerpts = message.attachments.lazy.filter { $0.text?.isEmpty == false }
-            return count + (message.role == "user" ? excerpts.count : 0)
-        }
-        let excerptBytes = excerptByteBudget / max(1, attachmentCount)
+        let attachments = messages.filter { $0.role == "user" }.flatMap(\.attachments)
+        let readable = attachments.filter { $0.text?.isEmpty == false }
+        let toolCount = readable.filter(\.isToolResult).count
+        let attachmentCount = readable.count - toolCount
+        let toolBudget = if toolCount == 0 { 0 }
+            else if attachmentCount == 0 { excerptByteBudget }
+            else { excerptByteBudget / 2 }
+        let excerptBytes = (excerptByteBudget - toolBudget) / max(1, attachmentCount)
+        let toolBytes = toolBudget / max(1, toolCount)
         return messages.map { message in
             guard message.role == "user", !message.attachments.isEmpty else { return message }
             let details = message.attachments.map { attachment in
@@ -442,8 +484,13 @@ final class LlamaRuntime: @unchecked Sendable {
                 guard !text.isEmpty else {
                     return "Вложение «\(name)»: содержимое не предоставлено."
                 }
-                let prefix = utf8Prefix(text, byteLimit: excerptBytes)
+                let prefix = utf8Prefix(text, byteLimit: attachment.isToolResult ? toolBytes : excerptBytes)
                 let excerpt = prefix.trimmingCharacters(in: .whitespacesAndNewlines)
+                if attachment.isToolResult {
+                    let literal = attachmentLiteral(excerpt, vocabulary: vocabulary)
+                    return literal.isEmpty ? "Tool output (\(name)) is unavailable in this context."
+                        : "Tool output (\(name)):\n\(literal)"
+                }
                 guard !excerpt.isEmpty else {
                     return "Вложение «\(name)»: текст не помещается в отведённый контекст."
                 }
@@ -455,7 +502,8 @@ final class LlamaRuntime: @unchecked Sendable {
             let content = message.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 ? "Обработай вложения."
                 : message.content
-            return LlamaMessage(role: message.role, content: ([content] + details).joined(separator: "\n\n"))
+            let sections = message.attachments.contains(where: \.isToolResult) ? details + [content] : [content] + details
+            return LlamaMessage(role: message.role, content: sections.joined(separator: "\n\n"))
         }
     }
 

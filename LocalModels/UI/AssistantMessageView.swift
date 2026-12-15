@@ -16,6 +16,29 @@ struct AssistantMessageView: View, Equatable {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
+            if let activity = message.toolActivity {
+                if let output = activity.output {
+                    DisclosureGroup {
+                        Text(output)
+                            .font(.caption.monospaced())
+                            .textSelection(.enabled)
+                            .padding(.top, 4)
+                            .accessibilityIdentifier("chatToolOutput")
+                    } label: {
+                        toolStatus(activity)
+                    }
+                    .accessibilityIdentifier("chatToolResult")
+                } else {
+                    toolStatus(activity)
+                    if let error = activity.error {
+                        Text(error)
+                            .font(.caption)
+                            .foregroundStyle(KonturTheme.muted)
+                            .textSelection(.enabled)
+                    }
+                }
+            }
+
             if let reasoning {
                 ReasoningPanel(text: reasoning, isGenerating: isGenerating)
             }
@@ -30,14 +53,15 @@ struct AssistantMessageView: View, Equatable {
                             Label("Скопировать ответ", systemImage: "doc.on.doc")
                         }
                     }
-            } else if reasoning == nil && isGenerating {
+            } else if reasoning == nil && isGenerating && message.toolActivity?.status != .running {
                 HStack(spacing: 8) {
                     ProgressView().tint(KonturTheme.accent)
                     Text("Подготовка ответа…")
                 }
                 .font(.subheadline)
                 .foregroundStyle(KonturTheme.muted)
-            } else if !isGenerating && message.reachedContextLimit != true {
+            } else if !isGenerating && message.reachedContextLimit != true &&
+                        message.toolActivity?.status != .failed && message.toolActivity?.status != .cancelled {
                 Text("Финальный ответ не был сгенерирован.")
                     .font(.subheadline)
                     .foregroundStyle(KonturTheme.muted)
@@ -50,6 +74,27 @@ struct AssistantMessageView: View, Equatable {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func toolStatus(_ activity: ChatToolActivity) -> some View {
+        let status: String = switch activity.status {
+        case .running: "Выполняется…"
+        case .completed: "Готово"
+        case .failed: "Ошибка"
+        case .cancelled: "Отменено"
+        }
+        return Label {
+            Text("\(activity.tool.title) · \(status)")
+        } icon: {
+            if activity.status == .running {
+                ProgressView().tint(KonturTheme.accent)
+            } else {
+                Image(systemName: "wrench.and.screwdriver")
+            }
+        }
+        .font(.caption)
+        .foregroundStyle(KonturTheme.muted)
+        .accessibilityIdentifier("chatToolActivity")
     }
 }
 

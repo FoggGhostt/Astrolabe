@@ -7,11 +7,13 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		A10000000000000000000020 /* PyodideRuntime in Resources */ = {isa = PBXBuildFile; fileRef = A1000000000000000000001F /* PyodideRuntime */; };
 		A10000000000000000000019 /* Vendor/llama.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = A10000000000000000000018 /* Vendor/llama.xcframework */; };
 		A1000000000000000000001B /* SwiftMath in Frameworks */ = {isa = PBXBuildFile; productRef = A1000000000000000000001D /* SwiftMath */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
+		A1000000000000000000001F /* PyodideRuntime */ = {isa = PBXFileReference; lastKnownFileType = folder; name = PyodideRuntime; path = Vendor/PyodideRuntime; sourceTree = SOURCE_ROOT; };
 		A10000000000000000000006 /* Kontur.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Kontur.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		A10000000000000000000016 /* Config/Project.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Config/Project.xcconfig; sourceTree = SOURCE_ROOT; };
 		A10000000000000000000017 /* Config/App.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Config/App.xcconfig; sourceTree = SOURCE_ROOT; };
@@ -44,6 +46,7 @@
 				A10000000000000000000017 /* Config/App.xcconfig */,
 				A1000000000000000000001A /* Config/App.entitlements */,
 				A10000000000000000000018 /* Vendor/llama.xcframework */,
+				A1000000000000000000001F /* PyodideRuntime */,
 				A10000000000000000000004 /* Products */,
 			);
 			sourceTree = "<group>";
@@ -118,6 +121,7 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				A10000000000000000000020 /* PyodideRuntime in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
