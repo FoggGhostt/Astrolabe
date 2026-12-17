@@ -303,8 +303,8 @@ enum ChatToolRunner {
             \usepackage[T2A]{fontenc}, \usepackage[utf8]{inputenc}, \usepackage[russian]{babel}, then
             \usepackage{libertinus-type1}. Use regular LaTeX math commands for symbols.
             When using colored listings, load \usepackage{xcolor} before \usepackage{listings}.
-            Use breaklines=true to wrap long lines in listings, with optional breakindent or breakatwhitespace.
-            The listings package has no breakangle option.
+            Use documented listings keys such as language, basicstyle, numbers, frame, and backgroundcolor.
+            Use breaklines=true to wrap long lines, with optional breakindent or breakatwhitespace.
             Avoid commands that run external programs or download files.
 
             User request:

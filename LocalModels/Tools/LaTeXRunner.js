@@ -2,6 +2,7 @@ import { SiglumCompiler } from "./engine.js";
 
 const release = new URL(".", location.href).href;
 const native = window.webkit.messageHandlers.latexResult;
+const maximumListingsRepairs = 6;
 let compiler;
 
 function logTail(log) {
@@ -68,26 +69,39 @@ function sourceWithListingsColor(source, result) {
     return source.slice(0, documentStart) + String.raw`\usepackage{xcolor}` + source.slice(documentStart);
 }
 
+function unknownListingsKey(result) {
+    const log = result.log ?? "";
+    const firstError = /^(?:[^\r\n]+?:\d+:[ \t]*|![ \t]+)([^\r\n]+(?:\r?\n(?![ \t]*\r?\n)[^\r\n]+)*)/m.exec(log);
+    const summary = (result.error ?? "").replace(/^.*?:\d+:[ \t]*/, "");
+    // TeX wraps long diagnostic lines, including inside the key or family name.
+    const diagnostic = (firstError?.[1] ?? summary).replace(/\r?\n/g, "").trim();
+    const namedFamily = /^Package xkeyval Error:\s*[`'‘]([A-Za-z0-9_-]{1,64})['’]\s+undefined in families\s*[`'‘]lst['’](?:\.|$)/.exec(diagnostic);
+    if (namedFamily) return namedFamily[1];
+
+    // Plain keyval omits the family. A retry can only define the key for listings.
+    const unnamedFamily = /^Package keyval Error:\s*([A-Za-z0-9_-]{1,64})\s+undefined\./.exec(diagnostic);
+    return unnamedFamily && /\blistings\.sty\b/.test(log) ? unnamedFamily[1] : null;
+}
+
 function recoverListings(source, result) {
-    const log = result.log ?? result.error ?? "";
-    // TeX can wrap the key and family names across lines.
-    const diagnostic = log.replace(/\s/g, "").replace(/[`‘’]/g, "'");
-    const missingBreakangle = diagnostic.includes("PackagexkeyvalError:'breakangle'undefinedinfamilies'lst'") ||
-        (diagnostic.includes("PackagekeyvalError:breakangleundefined.") && /\blistings\.sty\b/.test(log));
-    if (missingBreakangle) {
+    const key = unknownListingsKey(result);
+    if (key !== null) {
         const documentClass = texWithoutComments(source).search(/(?<!\\)\\documentclass\b/);
         if (documentClass < 0) return null;
 
-        // Register just this unsupported option as a no-op, even when the class loads listings.
-        const ignoreBreakangle = String.raw`\AddToHook{package/listings/after}{\csname lst@Key\endcsname{breakangle}\relax[]{}}`;
+        // Register only this missing listings key, even when the class loads the package.
+        const definition = String.raw`\ifcsname KV@lst@\detokenize{${key}}\endcsname\else\csname lst@Key\endcsname{\detokenize{${key}}}\relax[]{}\fi`;
+        const hook = String.raw`\AddToHook{package/listings/after}{${definition}}`;
         return {
-            source: source.slice(0, documentClass) + ignoreBreakangle + source.slice(documentClass),
-            notice: "В настройках listings пропущен неподдерживаемый параметр breakangle.",
+            id: `listings:${key}`,
+            source: source.slice(0, documentClass) + hook + source.slice(documentClass),
+            notice: `В настройках listings пропущен неподдерживаемый параметр ${key}.`,
         };
     }
 
     const sourceWithColor = sourceWithListingsColor(source, result);
     return sourceWithColor === null ? null : {
+        id: "xcolor",
         source: sourceWithColor,
         notice: "Для цветного оформления listings подключён пакет xcolor.",
     };
@@ -127,23 +141,23 @@ window.startLaTeX = async ({ source, mainFile, files, maximumPDFBytes }) => {
         if (packages.length) await compiler.ctanFetcher.batchFetchPackages(packages);
         const options = { engine: "pdflatex", mainFile, additionalFiles, useCache: false };
         let result = await compiler.compile(source, options);
-        const repairNotices = [];
-        for (let attempt = 0; !result.success && attempt < 2; attempt++) {
+        const repairs = new Map();
+        for (let attempt = 0; !result.success && attempt < maximumListingsRepairs; attempt++) {
             const repair = recoverListings(source, result);
-            if (repair === null || repairNotices.includes(repair.notice)) break;
+            if (repair === null || repairs.has(repair.id)) break;
             recentMessages.length = 0;
             diagnostics.length = 0;
-            repairNotices.push(repair.notice);
+            repairs.set(repair.id, repair.notice);
             source = repair.source;
             result = await compiler.compile(source, options);
         }
-        const repairNotice = repairNotices.length ? repairNotices.join("\n") + "\n\n" : "";
         if (!result.success) {
             const log = [result.log, ...diagnostics, ...recentMessages].filter(Boolean).join("\n");
-            native.postMessage({ kind: "error", error: String(result.error).slice(0, 1000), log: repairNotice + logTail(log) });
+            native.postMessage({ kind: "error", error: String(result.error).slice(0, 1000), log: logTail(log) });
         } else if (result.pdf.length > maximumPDFBytes) {
             native.postMessage({ kind: "tooLarge" });
         } else {
+            const repairNotice = repairs.size ? [...repairs.values()].join("\n") + "\n\n" : "";
             native.postMessage({ kind: "pdf", base64: encode(result.pdf), log: repairNotice + logTail(result.log) });
         }
     } catch (error) {
