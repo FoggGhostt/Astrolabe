@@ -18,7 +18,6 @@ struct KonturRootView: View {
     @State private var sheetAfterModelPicker: Sheet?
     @State private var historyIsOpen = false
     @State private var answerPreview: AnswerPreview?
-    @State private var transcriptPosition = ScrollPosition(edge: .bottom)
     @State private var transcriptScrollPhase = ScrollPhase.idle
     @State private var transcriptFollowsEnd = true
     @FocusState private var composerFocused: Bool
@@ -30,6 +29,10 @@ struct KonturRootView: View {
         case settings
 
         var id: String { rawValue }
+    }
+
+    private enum TranscriptAnchor: Hashable {
+        case end
     }
 
     private var selectedModel: InstalledModel? {
@@ -44,6 +47,7 @@ struct KonturRootView: View {
                 emptyChat
             } else {
                 transcript
+                    .id(chat.currentChatID)
             }
             composer
         }
@@ -72,6 +76,8 @@ struct KonturRootView: View {
         .modifier(ChatAttachmentPicker(source: $attachmentSource, draft: attachmentDraft))
         .quickLookPreview($attachmentPreview)
         .onChange(of: chat.currentChatID) { _, _ in
+            transcriptScrollPhase = .idle
+            transcriptFollowsEnd = true
             attachmentDraft.discard()
             attachmentSource = nil
             attachmentPreview = nil
@@ -211,35 +217,41 @@ struct KonturRootView: View {
     }
 
     private var transcript: some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 20) {
-                ForEach(chat.messages) { message in
-                    messageView(message)
+        ScrollViewReader { reader in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 20) {
+                    ForEach(chat.messages) { message in
+                        messageView(message)
+                    }
+                    // This target stays in place when a reply starts, grows, or is removed.
+                    Color.clear
+                        .frame(height: 2)
+                        .accessibilityHidden(true)
+                        .id(TranscriptAnchor.end)
+                }
+                .padding(.horizontal, 18)
+                .padding(.top, 22)
+                .frame(maxWidth: 720)
+                .frame(maxWidth: .infinity)
+            }
+            .scrollDismissesKeyboard(.interactively)
+            .defaultScrollAnchor(.bottom, for: .initialOffset)
+            .defaultScrollAnchor(transcriptFollowsEnd ? .bottom : nil, for: .sizeChanges)
+            .onScrollGeometryChange(for: Bool.self, of: Self.isNearEnd) { _, nearEnd in
+                if transcriptScrollPhase == .interacting || transcriptScrollPhase == .decelerating {
+                    transcriptFollowsEnd = nearEnd
                 }
             }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 22)
-            .frame(maxWidth: 720)
-            .frame(maxWidth: .infinity)
-        }
-        .scrollDismissesKeyboard(.interactively)
-        .scrollPosition($transcriptPosition)
-        .defaultScrollAnchor(.bottom, for: .initialOffset)
-        .defaultScrollAnchor(transcriptFollowsEnd ? .bottom : nil, for: .sizeChanges)
-        .onScrollGeometryChange(for: Bool.self, of: Self.isNearEnd) { _, nearEnd in
-            if transcriptScrollPhase == .interacting || transcriptScrollPhase == .decelerating {
-                transcriptFollowsEnd = nearEnd
+            .onScrollPhaseChange { previous, phase, context in
+                transcriptScrollPhase = phase
+                if phase == .idle && (previous == .interacting || previous == .decelerating) {
+                    transcriptFollowsEnd = Self.isNearEnd(context.geometry)
+                }
             }
-        }
-        .onScrollPhaseChange { previous, phase, context in
-            transcriptScrollPhase = phase
-            if phase == .idle && (previous == .interacting || previous == .decelerating) {
-                transcriptFollowsEnd = Self.isNearEnd(context.geometry)
+            .onChange(of: chat.messages.last(where: { $0.role == .user })?.id) { _, _ in
+                transcriptFollowsEnd = true
+                reader.scrollTo(TranscriptAnchor.end, anchor: .bottom)
             }
-        }
-        .onChange(of: chat.messages.last?.id) { _, _ in
-            transcriptFollowsEnd = true
-            transcriptPosition.scrollTo(edge: .bottom)
         }
     }
 
