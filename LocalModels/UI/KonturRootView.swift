@@ -35,6 +35,26 @@ struct KonturRootView: View {
         case end
     }
 
+    private struct TranscriptViewport: Equatable {
+        let contentHeight: CGFloat
+        let viewportHeight: CGFloat
+        let endOffset: CGFloat
+        let isNearEnd: Bool
+        let needsEndAlignment: Bool
+        let isPastEnd: Bool
+
+        init(_ geometry: ScrollGeometry) {
+            contentHeight = geometry.contentSize.height
+            viewportHeight = geometry.containerSize.height
+            let insets = geometry.contentInsets
+            endOffset = max(-insets.top, contentHeight - viewportHeight + insets.bottom)
+            let distanceToEnd = endOffset - geometry.contentOffset.y
+            isNearEnd = distanceToEnd <= 56
+            needsEndAlignment = abs(distanceToEnd) > 1
+            isPastEnd = contentHeight > 0 && distanceToEnd < -1
+        }
+    }
+
     private var selectedModel: InstalledModel? {
         library.installed.first { $0.id == selectedModelID } ?? library.installed.first
     }
@@ -219,11 +239,11 @@ struct KonturRootView: View {
     private var transcript: some View {
         ScrollViewReader { reader in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 20) {
+                // The transcript needs its actual height as the live reply changes shape.
+                VStack(alignment: .leading, spacing: 20) {
                     ForEach(chat.messages) { message in
                         messageView(message)
                     }
-                    // This target stays in place when a reply starts, grows, or is removed.
                     Color.clear
                         .frame(height: 2)
                         .accessibilityHidden(true)
@@ -236,16 +256,29 @@ struct KonturRootView: View {
             }
             .scrollDismissesKeyboard(.interactively)
             .defaultScrollAnchor(.bottom, for: .initialOffset)
-            .defaultScrollAnchor(transcriptFollowsEnd ? .bottom : nil, for: .sizeChanges)
-            .onScrollGeometryChange(for: Bool.self, of: Self.isNearEnd) { _, nearEnd in
+            .onScrollGeometryChange(for: TranscriptViewport.self, of: TranscriptViewport.init) { previous, current in
                 if transcriptScrollPhase == .interacting || transcriptScrollPhase == .decelerating {
-                    transcriptFollowsEnd = nearEnd
+                    transcriptFollowsEnd = current.isNearEnd
+                    return
+                }
+                let resized = previous.contentHeight != current.contentHeight ||
+                    previous.viewportHeight != current.viewportHeight || previous.endOffset != current.endOffset
+                let needsRecovery = transcriptScrollPhase == .idle && current.isPastEnd
+                if transcriptScrollPhase != .tracking &&
+                    (needsRecovery || (transcriptFollowsEnd && resized && current.needsEndAlignment)) {
+                    reader.scrollTo(TranscriptAnchor.end, anchor: .bottom)
                 }
             }
             .onScrollPhaseChange { previous, phase, context in
                 transcriptScrollPhase = phase
-                if phase == .idle && (previous == .interacting || previous == .decelerating) {
-                    transcriptFollowsEnd = Self.isNearEnd(context.geometry)
+                guard phase == .idle else { return }
+                let viewport = TranscriptViewport(context.geometry)
+                if previous == .interacting || previous == .decelerating {
+                    transcriptFollowsEnd = viewport.isNearEnd
+                }
+                if viewport.isPastEnd ||
+                    (previous == .tracking && transcriptFollowsEnd && viewport.needsEndAlignment) {
+                    reader.scrollTo(TranscriptAnchor.end, anchor: .bottom)
                 }
             }
             .onChange(of: chat.messages.last(where: { $0.role == .user })?.id) { _, _ in
@@ -253,10 +286,6 @@ struct KonturRootView: View {
                 reader.scrollTo(TranscriptAnchor.end, anchor: .bottom)
             }
         }
-    }
-
-    private static func isNearEnd(_ geometry: ScrollGeometry) -> Bool {
-        geometry.visibleRect.maxY + 56 >= geometry.contentSize.height
     }
 
     @ViewBuilder
