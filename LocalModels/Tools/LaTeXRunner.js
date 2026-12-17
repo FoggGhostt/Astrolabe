@@ -46,12 +46,16 @@ function projectDependencies(source, files) {
     return { packages: [...packages], needsCyrillicFonts: packages.has("cyrillic") && !hasLibertinus };
 }
 
+function texWithoutComments(source) {
+    // Keep source offsets and line numbers when ignoring comments.
+    return source.replace(/\\[%\\]|%[^\r\n]*/g, match => match[0] === "%" ? " ".repeat(match.length) : match);
+}
+
 function sourceWithListingsColor(source, result) {
-    if (result.success || !result.error?.includes("Undefined control sequence") ||
+    if (!result.error?.includes("Undefined control sequence") ||
         !/\\lst@[A-Za-z@]+\s*->\s*\\color\b/.test(result.log ?? "")) return null;
 
-    // Mask comments without moving the offsets in the original source.
-    const uncommented = source.replace(/\\[%\\]|%[^\r\n]*/g, match => match[0] === "%" ? " ".repeat(match.length) : match);
+    const uncommented = texWithoutComments(source);
     const documentStart = uncommented.search(/(?<!\\)\\begin\s*\{\s*document\s*\}/);
     if (documentStart < 0) return null;
 
@@ -62,6 +66,31 @@ function sourceWithListingsColor(source, result) {
     }
 
     return source.slice(0, documentStart) + String.raw`\usepackage{xcolor}` + source.slice(documentStart);
+}
+
+function recoverListings(source, result) {
+    const log = result.log ?? result.error ?? "";
+    // TeX can wrap the key and family names across lines.
+    const diagnostic = log.replace(/\s/g, "").replace(/[`‘’]/g, "'");
+    const missingBreakangle = diagnostic.includes("PackagexkeyvalError:'breakangle'undefinedinfamilies'lst'") ||
+        (diagnostic.includes("PackagekeyvalError:breakangleundefined.") && /\blistings\.sty\b/.test(log));
+    if (missingBreakangle) {
+        const documentClass = texWithoutComments(source).search(/(?<!\\)\\documentclass\b/);
+        if (documentClass < 0) return null;
+
+        // Register just this unsupported option as a no-op, even when the class loads listings.
+        const ignoreBreakangle = String.raw`\AddToHook{package/listings/after}{\csname lst@Key\endcsname{breakangle}\relax[]{}}`;
+        return {
+            source: source.slice(0, documentClass) + ignoreBreakangle + source.slice(documentClass),
+            notice: "В настройках listings пропущен неподдерживаемый параметр breakangle.",
+        };
+    }
+
+    const sourceWithColor = sourceWithListingsColor(source, result);
+    return sourceWithColor === null ? null : {
+        source: sourceWithColor,
+        notice: "Для цветного оформления listings подключён пакет xcolor.",
+    };
 }
 
 window.startLaTeX = async ({ source, mainFile, files, maximumPDFBytes }) => {
@@ -98,14 +127,17 @@ window.startLaTeX = async ({ source, mainFile, files, maximumPDFBytes }) => {
         if (packages.length) await compiler.ctanFetcher.batchFetchPackages(packages);
         const options = { engine: "pdflatex", mainFile, additionalFiles, useCache: false };
         let result = await compiler.compile(source, options);
-        let repairNotice = "";
-        const repairedSource = sourceWithListingsColor(source, result);
-        if (repairedSource !== null) {
+        const repairNotices = [];
+        for (let attempt = 0; !result.success && attempt < 2; attempt++) {
+            const repair = recoverListings(source, result);
+            if (repair === null || repairNotices.includes(repair.notice)) break;
             recentMessages.length = 0;
             diagnostics.length = 0;
-            repairNotice = "Для цветного оформления listings подключён пакет xcolor.\n\n";
-            result = await compiler.compile(repairedSource, options);
+            repairNotices.push(repair.notice);
+            source = repair.source;
+            result = await compiler.compile(source, options);
         }
+        const repairNotice = repairNotices.length ? repairNotices.join("\n") + "\n\n" : "";
         if (!result.success) {
             const log = [result.log, ...diagnostics, ...recentMessages].filter(Boolean).join("\n");
             native.postMessage({ kind: "error", error: String(result.error).slice(0, 1000), log: repairNotice + logTail(log) });
