@@ -5,6 +5,7 @@ struct MarkdownSelectionText: UIViewRepresentable {
     let text: AttributedString
     let mathPointSize: CGFloat
     let inlineMathWidth: CGFloat
+    let maximumHeight: CGFloat
     let initialSelectionPoint: CGPoint?
 
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -55,8 +56,7 @@ struct MarkdownSelectionText: UIViewRepresentable {
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: UITextView, context: Context) -> CGSize? {
         guard let width = proposal.width, width.isFinite, width > 0 else { return nil }
         let fitted = uiView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude))
-        let heightLimit = proposal.height ?? .greatestFiniteMagnitude
-        return CGSize(width: width, height: min(ceil(fitted.height), heightLimit))
+        return CGSize(width: width, height: min(max(60, ceil(fitted.height)), maximumHeight))
     }
 
     @MainActor

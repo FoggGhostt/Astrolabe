@@ -97,9 +97,9 @@ struct AnswerPreviewOverlay: View {
                     text: preview.formattedText,
                     mathPointSize: mathPointSize,
                     inlineMathWidth: bodyWidth,
+                    maximumHeight: availableHeight,
                     initialSelectionPoint: selectionPoint(for: bodyWidth)
                 )
-                .frame(minHeight: min(60, availableHeight), maxHeight: availableHeight)
                 .frame(width: bodyWidth)
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
                     measuredBodyHeight = height
