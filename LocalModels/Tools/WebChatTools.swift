@@ -29,7 +29,7 @@ enum WebChatTools {
             throw WebChatToolError.invalidURL
         }
 
-        let session = makeSession()
+        let session = makeSession(resourceTimeout: resourceTimeout)
         defer { session.invalidateAndCancel() }
         let clock = ContinuousClock()
         let deadline = clock.now.advanced(by: .seconds(resourceTimeout))
@@ -94,15 +94,24 @@ enum WebChatTools {
         return components.url
     }
 
-    private static func makeSession() -> URLSession {
+    static func makeSession(resourceTimeout: TimeInterval) -> URLSession {
         let configuration = URLSessionConfiguration.ephemeral
-        configuration.timeoutIntervalForRequest = 12
+        configuration.timeoutIntervalForRequest = min(12, resourceTimeout)
         configuration.timeoutIntervalForResource = resourceTimeout
         configuration.httpShouldSetCookies = false
         configuration.httpCookieStorage = nil
         configuration.urlCredentialStorage = nil
         configuration.urlCache = nil
         return URLSession(configuration: configuration)
+    }
+
+    static func redirectLocation(at url: URL, using session: URLSession) async -> URL? {
+        guard let (bytes, response) = try? await session.bytes(from: url, delegate: NoRedirects()) else { return nil }
+        defer { bytes.task.cancel() }
+        guard let http = response as? HTTPURLResponse,
+              [301, 302, 303, 307, 308].contains(http.statusCode),
+              let location = http.value(forHTTPHeaderField: "Location"), location.utf8.count <= 2_048 else { return nil }
+        return URL(string: location, relativeTo: url)?.absoluteURL
     }
 
     private static func requireHTTP(_ response: URLResponse) throws -> HTTPURLResponse {

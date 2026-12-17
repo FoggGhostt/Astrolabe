@@ -3,6 +3,7 @@ import Foundation
 enum ChatToolIntent {
     enum Route {
         case classify([ChatTool])
+        case search(String)
         case read(URL, request: String)
         case unavailable(ChatTool)
         case missingAddress
@@ -11,6 +12,9 @@ enum ChatToolIntent {
     static func route(request: String, messages: [LlamaMessage], enabled: [ChatTool]) -> Route {
         let current = UserRequest(request)
         let explicitlyRequested = ChatTool.allCases.filter { current.explicitlyRequests($0) }
+        if explicitlyRequested.allSatisfy({ $0 == .webSearch }), let query = current.directSearchQuery {
+            return enabled.contains(.webSearch) ? .search(query) : .unavailable(.webSearch)
+        }
         let otherTools = explicitlyRequested.filter { $0 != .fetchURL }
         if !otherTools.isEmpty {
             let available = otherTools.filter(enabled.contains)
@@ -114,6 +118,16 @@ enum ChatToolIntent {
 
         var blocksSearch: Bool {
             matches(#"\b(?:не\s+(?:(?:надо|нужно|следует)\s+)?(?:ищи\w*|искать|гугли\w*|гуглить)|(?:не\s+(?:используй\w*|вызови\w*)|а\s+не|без)\s+(?:поиск\w*|web_search|google|гугл\w*)|(?:do\s+not|don['’]t)\s+(?:search|google|use\s+web_search)|without\s+(?:web\s+)?search)\b"#)
+        }
+
+        var directSearchQuery: String? {
+            guard !blocksSearch, !original.contains(where: \.isNewline),
+                  let command = original.range(
+                    of: #"^\s*(?:погугли(?:те)?|гугли(?:те)?|(?:поищи(?:те)?|найди(?:те)?)\s+в\s+(?:гугле|google|интернете)|search\s+(?:google|the\s+web)\s+for)(?:\s*:\s*|\s+)"#,
+                    options: [.regularExpression, .caseInsensitive]
+                  ) else { return nil }
+            let query = original[command.upperBound...].trimmingCharacters(in: .whitespaces)
+            return query.isEmpty ? nil : query
         }
 
         func explicitlyRequests(_ tool: ChatTool) -> Bool {

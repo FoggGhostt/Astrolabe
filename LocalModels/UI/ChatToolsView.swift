@@ -73,7 +73,7 @@ struct ChatToolsView: View {
             }
 
             if tool == .webSearch {
-                Text("Выдача Google откроется в браузере по кнопке в чате.")
+                Text("Приложение отправляет поисковый запрос в Google и передаёт найденные фрагменты модели.")
                     .font(.caption)
                     .foregroundStyle(KonturTheme.muted)
             } else if tool == .fetchURL {
