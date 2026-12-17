@@ -302,6 +302,7 @@ enum ChatToolRunner {
             only as needed. The compiler is pdfLaTeX. For Russian text load \usepackage{cmap},
             \usepackage[T2A]{fontenc}, \usepackage[utf8]{inputenc}, \usepackage[russian]{babel}, then
             \usepackage{libertinus-type1}. Use regular LaTeX math commands for symbols.
+            When using colored listings, load \usepackage{xcolor} before \usepackage{listings}.
             Avoid commands that run external programs or download files.
 
             User request:

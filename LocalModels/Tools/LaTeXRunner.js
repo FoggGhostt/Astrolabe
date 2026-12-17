@@ -46,6 +46,24 @@ function projectDependencies(source, files) {
     return { packages: [...packages], needsCyrillicFonts: packages.has("cyrillic") && !hasLibertinus };
 }
 
+function sourceWithListingsColor(source, result) {
+    if (result.success || !result.error?.includes("Undefined control sequence") ||
+        !/\\lst@[A-Za-z@]+\s*->\s*\\color\b/.test(result.log ?? "")) return null;
+
+    // Mask comments without moving the offsets in the original source.
+    const uncommented = source.replace(/\\[%\\]|%[^\r\n]*/g, match => match[0] === "%" ? " ".repeat(match.length) : match);
+    const documentStart = uncommented.search(/(?<!\\)\\begin\s*\{\s*document\s*\}/);
+    if (documentStart < 0) return null;
+
+    const preamble = uncommented.slice(0, documentStart);
+    const declarations = preamble.matchAll(/\\(?:usepackage|RequirePackage)\s*(?:\[[^\]]*\])?\s*\{([^}]*)\}/g);
+    for (const [, packages] of declarations) {
+        if (packages.split(",").some(name => name.trim() === "xcolor")) return null;
+    }
+
+    return source.slice(0, documentStart) + String.raw`\usepackage{xcolor}` + source.slice(documentStart);
+}
+
 window.startLaTeX = async ({ source, mainFile, files, maximumPDFBytes }) => {
     const recentMessages = [];
     const diagnostics = [];
@@ -78,14 +96,23 @@ window.startLaTeX = async ({ source, mainFile, files, maximumPDFBytes }) => {
         });
         await compiler.init();
         if (packages.length) await compiler.ctanFetcher.batchFetchPackages(packages);
-        const result = await compiler.compile(source, { engine: "pdflatex", mainFile, additionalFiles, useCache: false });
+        const options = { engine: "pdflatex", mainFile, additionalFiles, useCache: false };
+        let result = await compiler.compile(source, options);
+        let repairNotice = "";
+        const repairedSource = sourceWithListingsColor(source, result);
+        if (repairedSource !== null) {
+            recentMessages.length = 0;
+            diagnostics.length = 0;
+            repairNotice = "Для цветного оформления listings подключён пакет xcolor.\n\n";
+            result = await compiler.compile(repairedSource, options);
+        }
         if (!result.success) {
             const log = [result.log, ...diagnostics, ...recentMessages].filter(Boolean).join("\n");
-            native.postMessage({ kind: "error", error: String(result.error).slice(0, 1000), log: logTail(log) });
+            native.postMessage({ kind: "error", error: String(result.error).slice(0, 1000), log: repairNotice + logTail(log) });
         } else if (result.pdf.length > maximumPDFBytes) {
             native.postMessage({ kind: "tooLarge" });
         } else {
-            native.postMessage({ kind: "pdf", base64: encode(result.pdf), log: logTail(result.log) });
+            native.postMessage({ kind: "pdf", base64: encode(result.pdf), log: repairNotice + logTail(result.log) });
         }
     } catch (error) {
         native.postMessage({ kind: "error", error: String(error).slice(0, 1000), log: logTail(recentMessages.join("\n")) });
