@@ -51,6 +51,41 @@ struct ChatMarkdownBlock: Identifiable {
         self.mathLaTeX = mathLaTeX
         self.unclosedMathLaTeX = unclosedMathLaTeX
     }
+
+    static func selectableText(from markdown: String) -> String {
+        var parser = ChatMarkdownParser(previousInlineText: [:])
+        let text = joinForSelection(parser.parse(markdown))
+        return text.isEmpty ? markdown : text
+    }
+
+    private static func joinForSelection(_ blocks: [Self]) -> String {
+        blocks.map(\.selectionText).filter { !$0.isEmpty }.joined(separator: "\n\n")
+    }
+
+    private var selectionText: String {
+        switch content {
+        case .paragraph(let text), .heading(_, let text):
+            return unclosedMathLaTeX ?? String(text.characters)
+        case .list(let items):
+            return items.map { item in
+                let indent = String(repeating: "  ", count: min(item.depth, 4))
+                let marker = item.task.map { $0 ? "☑" : "☐" } ?? item.marker
+                return "\(indent)\(marker) \(String(item.text.characters))"
+            }.joined(separator: "\n")
+        case .quote(let blocks):
+            return Self.joinForSelection(blocks)
+        case .code(_, let source, _):
+            return source
+        case .math(let fallback):
+            return mathLaTeX ?? fallback
+        case .rule:
+            return ""
+        case .table(let header, _, let rows):
+            return ([header] + rows.map(\.cells)).map { cells in
+                cells.map { String($0.characters) }.joined(separator: "\t")
+            }.joined(separator: "\n")
+        }
+    }
 }
 
 final class ChatMarkdownCache {
