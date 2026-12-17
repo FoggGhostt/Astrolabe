@@ -3,14 +3,9 @@ import UIKit
 
 struct MarkdownSelectionText: UIViewRepresentable {
     let text: AttributedString
-    let wholeAnswer: String
-    var textStyle: UIFont.TextStyle = .body
-    var weight: UIFont.Weight = .regular
-    var alignment: NSTextAlignment = .natural
-    var mathPointSize: CGFloat = 17
-    var inlineMathWidth: CGFloat = 0
-    var monospaced = false
-    var lineSpacing: CGFloat = 4
+    let mathPointSize: CGFloat
+    let inlineMathWidth: CGFloat
+    let initialSelectionPoint: CGPoint?
 
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
@@ -22,7 +17,7 @@ struct MarkdownSelectionText: UIViewRepresentable {
         let view = FormulaCopyTextView()
         view.isEditable = false
         view.isSelectable = true
-        view.isScrollEnabled = false
+        view.isScrollEnabled = true
         view.backgroundColor = .clear
         view.tintColor = UIColor(KonturTheme.accent)
         view.textContainerInset = .zero
@@ -32,22 +27,16 @@ struct MarkdownSelectionText: UIViewRepresentable {
             .underlineStyle: NSUnderlineStyle.single.rawValue
         ]
         view.accessibilityIdentifier = "answerSelectionText"
-        view.delegate = context.coordinator
         return view
     }
 
     func updateUIView(_ view: UITextView, context: Context) {
         let coordinator = context.coordinator
-        coordinator.wholeAnswer = wholeAnswer
+        defer { (view as? FormulaCopyTextView)?.requestInitialSelection(at: initialSelectionPoint) }
         let rendering = Rendering(
             text: text,
-            textStyle: textStyle,
-            weight: weight,
-            alignment: alignment,
             mathPointSize: mathPointSize,
             inlineMathWidth: inlineMathWidth,
-            monospaced: monospaced,
-            lineSpacing: lineSpacing,
             contentSizeCategory: UIContentSizeCategory(dynamicTypeSize)
         )
         guard coordinator.rendering != rendering else { return }
@@ -64,76 +53,59 @@ struct MarkdownSelectionText: UIViewRepresentable {
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: UITextView, context: Context) -> CGSize? {
-        let width: CGFloat
-        if let proposedWidth = proposal.width, proposedWidth.isFinite {
-            guard proposedWidth > 0 else { return nil }
-            width = proposedWidth
-        } else {
-            let bounds = uiView.attributedText.boundingRect(
-                with: CGSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude),
-                options: [.usesLineFragmentOrigin, .usesFontLeading],
-                context: nil
-            )
-            width = max(1, ceil(bounds.width))
-        }
-        let fitted = uiView.sizeThatFits(CGSize(width: width, height: CGFloat.greatestFiniteMagnitude))
-        return CGSize(width: width, height: ceil(fitted.height))
+        guard let width = proposal.width, width.isFinite, width > 0 else { return nil }
+        let fitted = uiView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude))
+        let heightLimit = proposal.height ?? .greatestFiniteMagnitude
+        return CGSize(width: width, height: min(ceil(fitted.height), heightLimit))
     }
 
     @MainActor
-    final class Coordinator: NSObject, UITextViewDelegate {
+    final class Coordinator {
         fileprivate var rendering: Rendering?
-        var wholeAnswer = ""
-
-        func textView(_ textView: UITextView, editMenuForTextIn range: NSRange, suggestedActions: [UIMenuElement]) -> UIMenu? {
-            answerEditMenu(suggestedActions)
-        }
-
-        @available(iOS 26, *)
-        func textView(
-            _ textView: UITextView, editMenuForTextInRanges ranges: [NSValue], suggestedActions: [UIMenuElement]
-        ) -> UIMenu? {
-            answerEditMenu(suggestedActions)
-        }
-
-        private func answerEditMenu(_ suggestedActions: [UIMenuElement]) -> UIMenu {
-            let copyAnswer = UIAction(title: "Скопировать ответ", image: UIImage(systemName: "doc.on.doc")) { [weak self] _ in
-                guard let self else { return }
-                UIPasteboard.general.string = self.wholeAnswer
-            }
-            return UIMenu(children: [copyAnswer] + suggestedActions)
-        }
     }
 
     fileprivate struct Rendering: Equatable {
         let text: AttributedString
-        let textStyle: UIFont.TextStyle
-        let weight: UIFont.Weight
-        let alignment: NSTextAlignment
         let mathPointSize: CGFloat
         let inlineMathWidth: CGFloat
-        let monospaced: Bool
-        let lineSpacing: CGFloat
         let contentSizeCategory: UIContentSizeCategory
 
         @MainActor
         func makeContent() -> NSAttributedString {
             let traits = UITraitCollection(preferredContentSizeCategory: contentSizeCategory)
-            let fontSize = UIFont.preferredFont(forTextStyle: textStyle, compatibleWith: traits).pointSize
             let paragraph = NSMutableParagraphStyle()
-            paragraph.alignment = alignment
-            paragraph.lineSpacing = lineSpacing
+            paragraph.lineSpacing = 4
+            let centered = NSMutableParagraphStyle()
+            centered.alignment = .center
+            centered.lineSpacing = paragraph.lineSpacing
             let result = NSMutableAttributedString(string: "")
             let foreground = UIColor(KonturTheme.text)
+            var quoteParagraphs: [Int: NSParagraphStyle] = [:]
 
             for run in text.runs {
                 let intent = run[AttributeScopes.FoundationAttributes.InlinePresentationIntentAttribute.self] ?? []
                 let link = run[AttributeScopes.FoundationAttributes.LinkAttribute.self]
                 let color = run[AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self]
+                let style = run[AnswerPreviewStyleAttribute.self]
+                let isDisplayMath = style == .displayMath
+                let quoteDepth = min(run[AnswerPreviewQuoteDepthAttribute.self] ?? 0, 4)
+                var paragraphStyle: NSParagraphStyle = isDisplayMath ? centered : paragraph
+                if quoteDepth > 0, !isDisplayMath {
+                    if let quote = quoteParagraphs[quoteDepth] {
+                        paragraphStyle = quote
+                    } else {
+                        let quote = NSMutableParagraphStyle()
+                        quote.lineSpacing = paragraph.lineSpacing
+                        quote.headIndent = CGFloat(quoteDepth) * 14
+                        quote.firstLineHeadIndent = quote.headIndent
+                        quoteParagraphs[quoteDepth] = quote
+                        paragraphStyle = quote
+                    }
+                }
                 var attributes: [NSAttributedString.Key: Any] = [
-                    .font: font(pointSize: fontSize, intent: intent),
+                    .font: font(intent: intent, previewStyle: style, traits: traits),
                     .foregroundColor: color.map { UIColor($0) } ?? foreground,
-                    .paragraphStyle: paragraph
+                    .paragraphStyle: paragraphStyle
                 ]
                 if intent.contains(.strikethrough) {
                     attributes[.strikethroughStyle] = NSUnderlineStyle.single.rawValue
@@ -143,7 +115,9 @@ struct MarkdownSelectionText: UIViewRepresentable {
                 }
                 if link == nil, let formula = run[ChatInlineMathAttribute.self] {
                     if inlineMathWidth > 0,
-                       let image = ChatMathRenderer.render(formula.latex, pointSize: mathPointSize, displayMode: false),
+                       let image = ChatMathRenderer.render(
+                           formula.latex, pointSize: mathPointSize, displayMode: isDisplayMath
+                       ),
                        image.size.width <= inlineMathWidth {
                         attributes[.attachment] = FormulaAttachment(source: formula.source, image: image, tint: foreground)
                         result.append(NSAttributedString(string: "\u{FFFC}", attributes: attributes))
@@ -158,10 +132,26 @@ struct MarkdownSelectionText: UIViewRepresentable {
         }
 
         @MainActor
-        private func font(pointSize: CGFloat, intent: InlinePresentationIntent) -> UIFont {
-            let selectedWeight = intent.contains(.stronglyEmphasized) && weight.rawValue < UIFont.Weight.bold.rawValue
-                ? UIFont.Weight.bold : weight
-            let font = monospaced || intent.contains(.code)
+        private func font(
+            intent: InlinePresentationIntent, previewStyle: AnswerPreviewStyle?, traits: UITraitCollection
+        ) -> UIFont {
+            let baseStyle: UIFont.TextStyle
+            let baseWeight: UIFont.Weight
+            switch previewStyle {
+            case .heading(let level):
+                baseStyle = level == 1 ? .title2 : level == 2 ? .title3 : .headline
+                baseWeight = level <= 2 ? .bold : .semibold
+            case .code:
+                baseStyle = .footnote
+                baseWeight = .regular
+            default:
+                baseStyle = .body
+                baseWeight = .regular
+            }
+            let pointSize = UIFont.preferredFont(forTextStyle: baseStyle, compatibleWith: traits).pointSize
+            let selectedWeight = intent.contains(.stronglyEmphasized) && baseWeight.rawValue < UIFont.Weight.bold.rawValue
+                ? UIFont.Weight.bold : baseWeight
+            let font = previewStyle == .code || intent.contains(.code)
                 ? UIFont.monospacedSystemFont(ofSize: pointSize, weight: selectedWeight)
                 : UIFont.systemFont(ofSize: pointSize, weight: selectedWeight)
             guard intent.contains(.emphasized),
@@ -186,6 +176,75 @@ private final class FormulaAttachment: NSTextAttachment {
 }
 
 private final class FormulaCopyTextView: UITextView {
+    private var initialSelectionPoint: CGPoint?
+    private var didRequestInitialSelection = false
+
+    func requestInitialSelection(at point: CGPoint?) {
+        guard !didRequestInitialSelection, let point, point.x.isFinite, point.y.isFinite else { return }
+        didRequestInitialSelection = true
+        initialSelectionPoint = point
+        setNeedsLayout()
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if initialSelectionPoint != nil {
+            setNeedsLayout()
+        }
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        guard let point = initialSelectionPoint, window != nil,
+              bounds.width > 0, bounds.height > 0, !text.isEmpty else { return }
+        initialSelectionPoint = nil
+        // Activate after layout to avoid changing first responder during a view update.
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            guard self.window != nil else {
+                self.initialSelectionPoint = point
+                return
+            }
+            self.selectWord(at: point)
+        }
+    }
+
+    private func selectWord(at point: CGPoint) {
+        let contentHeight = isScrollEnabled ? max(bounds.height, contentSize.height) : bounds.height
+        let location = CGPoint(
+            x: min(max(0, point.x), max(0, bounds.width - 1)),
+            y: min(max(0, point.y), max(0, contentHeight - 1))
+        )
+        guard let position = closestPosition(to: location),
+              let range = nearestWord(to: position), becomeFirstResponder() else { return }
+        selectedTextRange = range
+        if isScrollEnabled, !bounds.inset(by: adjustedContentInset).contains(firstRect(for: range)) {
+            scrollRangeToVisible(selectedRange)
+        }
+    }
+
+    private func nearestWord(to position: UITextPosition) -> UITextRange? {
+        let forward = UITextDirection.storage(.forward)
+        let backward = UITextDirection.storage(.backward)
+        if let range = tokenizer.rangeEnclosingPosition(position, with: .word, inDirection: forward)
+            ?? tokenizer.rangeEnclosingPosition(position, with: .word, inDirection: backward) {
+            return range
+        }
+        let following = tokenizer.position(from: position, toBoundary: .word, inDirection: forward)
+            .flatMap {
+                tokenizer.rangeEnclosingPosition($0, with: .word, inDirection: forward)
+                    ?? tokenizer.rangeEnclosingPosition($0, with: .word, inDirection: backward)
+            }
+        let preceding = tokenizer.position(from: position, toBoundary: .word, inDirection: backward)
+            .flatMap {
+                tokenizer.rangeEnclosingPosition($0, with: .word, inDirection: backward)
+                    ?? tokenizer.rangeEnclosingPosition($0, with: .word, inDirection: forward)
+            }
+        guard let following, let preceding else { return following ?? preceding }
+        return offset(from: position, to: following.start) < offset(from: preceding.end, to: position)
+            ? following : preceding
+    }
+
     override func copy(_ sender: Any?) {
         let range = selectedRange
         guard range.location != NSNotFound, range.length > 0, NSMaxRange(range) <= attributedText.length else {

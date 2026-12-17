@@ -3,6 +3,11 @@ import SwiftUI
 struct AssistantMessageView: View, Equatable {
     let message: ChatMessage
     let isGenerating: Bool
+    let openAnswerPreview: (AnswerPreview) -> Void
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.message == rhs.message && lhs.isGenerating == rhs.isGenerating
+    }
 
     private var hasAnswer: Bool {
         message.text.contains { !$0.isWhitespace }
@@ -51,8 +56,7 @@ struct AssistantMessageView: View, Equatable {
             }
 
             if hasAnswer {
-                ChatMarkdownView(text: message.text, selectsAnswerText: true)
-                    .accessibilityIdentifier("modelAnswer")
+                PreviewableAnswer(text: message.text, presentAnswerPreview: openAnswerPreview)
             } else if reasoning == nil && isGenerating && message.toolActivity?.status != .running &&
                         message.toolActivity?.searchURL == nil {
                 HStack(spacing: 8) {

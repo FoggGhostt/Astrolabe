@@ -51,34 +51,6 @@ struct ChatMarkdownBlock: Identifiable {
         self.mathLaTeX = mathLaTeX
         self.unclosedMathLaTeX = unclosedMathLaTeX
     }
-
-    static func joiningAdjacentParagraphs(_ blocks: [Self]) -> [Self] {
-        var joined: [Self] = []
-        var paragraphID: Int?
-        var paragraphs = AttributedString()
-
-        for block in blocks {
-            if case .paragraph(let text) = block.content, block.unclosedMathLaTeX == nil {
-                if paragraphID == nil {
-                    paragraphID = block.id
-                } else {
-                    paragraphs.append(AttributedString("\n\n"))
-                }
-                paragraphs.append(text)
-            } else {
-                if let id = paragraphID {
-                    joined.append(Self(id: id, content: .paragraph(paragraphs)))
-                    paragraphID = nil
-                    paragraphs = AttributedString()
-                }
-                joined.append(block)
-            }
-        }
-        if let id = paragraphID {
-            joined.append(Self(id: id, content: .paragraph(paragraphs)))
-        }
-        return joined
-    }
 }
 
 final class ChatMarkdownCache {

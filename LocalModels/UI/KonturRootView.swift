@@ -17,6 +17,7 @@ struct KonturRootView: View {
     @State private var modelPickerOpen = false
     @State private var sheetAfterModelPicker: Sheet?
     @State private var historyIsOpen = false
+    @State private var answerPreview: AnswerPreview?
     @State private var transcriptPosition = ScrollPosition(edge: .bottom)
     @State private var transcriptScrollPhase = ScrollPhase.idle
     @State private var transcriptFollowsEnd = true
@@ -46,16 +47,24 @@ struct KonturRootView: View {
             }
             composer
         }
-        .allowsHitTesting(!historyIsOpen)
-        .accessibilityHidden(historyIsOpen)
+        .allowsHitTesting(!historyIsOpen && answerPreview == nil)
+        .accessibilityHidden(historyIsOpen || answerPreview != nil)
         .gesture(ChatHistoryEdgeSwipe(
             isEnabled: !historyIsOpen && !modelPickerOpen && presentedSheet == nil && chat.errorMessage == nil &&
-                attachmentSource == nil && attachmentPreview == nil && attachmentDraft.errorMessage == nil && !cameraAccessDenied,
+                attachmentSource == nil && attachmentPreview == nil && attachmentDraft.errorMessage == nil &&
+                !cameraAccessDenied && answerPreview == nil,
             onSwipe: { setHistoryOpen(true) }
         ))
         .overlay {
             historyOverlay
         }
+        .overlay {
+            if let answerPreview {
+                AnswerPreviewOverlay(preview: answerPreview, close: closeAnswerPreview)
+                    .transition(.opacity)
+            }
+        }
+        .coordinateSpace(name: AnswerPreviewSpace.transcript)
         .foregroundStyle(KonturTheme.text)
         .background(KonturTheme.background.ignoresSafeArea())
         .preferredColorScheme(.dark)
@@ -66,6 +75,7 @@ struct KonturRootView: View {
             attachmentDraft.discard()
             attachmentSource = nil
             attachmentPreview = nil
+            answerPreview = nil
         }
         .sheet(item: $presentedSheet) { sheet in
             switch sheet {
@@ -105,6 +115,20 @@ struct KonturRootView: View {
             Button("Отмена", role: .cancel) {}
         } message: {
             Text("Разрешите этому приложению доступ к камере в настройках iPhone.")
+        }
+    }
+
+    private func openAnswerPreview(_ preview: AnswerPreview) {
+        guard answerPreview == nil, !historyIsOpen else { return }
+        composerFocused = false
+        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) {
+            answerPreview = preview
+        }
+    }
+
+    private func closeAnswerPreview() {
+        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) {
+            answerPreview = nil
         }
     }
 
@@ -245,7 +269,8 @@ struct KonturRootView: View {
         } else {
             AssistantMessageView(
                 message: message,
-                isGenerating: chat.isGenerating && message.id == chat.messages.last?.id
+                isGenerating: chat.isGenerating && message.id == chat.messages.last?.id,
+                openAnswerPreview: openAnswerPreview
             )
             .equatable()
         }
