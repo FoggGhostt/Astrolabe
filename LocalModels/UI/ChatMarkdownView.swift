@@ -156,7 +156,7 @@ private struct MarkdownBlocksView: View {
             }
         case .table(let header, let alignments, let rows):
             if interactive {
-                MarkdownTableView(header: header, alignments: alignments, rows: rows)
+                MarkdownTableView(header: header, alignments: alignments, rows: rows, availableWidth: inlineMathWidth)
             } else {
                 ShortcutTableBlock(header: header, rows: rows)
             }
@@ -462,12 +462,18 @@ private struct MarkdownTableView: View {
     let header: [AttributedString]
     let alignments: [ChatMarkdownBlock.ColumnAlignment]
     let rows: [ChatMarkdownBlock.TableRow]
-    private let maxColumnWidth: CGFloat = 230
+    let availableWidth: CGFloat
     private let cellPadding: CGFloat = 12
+
+    private var columnWidth: CGFloat {
+        let minimumWidth: CGFloat = 118
+        let maximumWidth: CGFloat = 230
+        return min(maximumWidth, max(minimumWidth, availableWidth / CGFloat(max(header.count, 1))))
+    }
 
     var body: some View {
         ScrollView(.horizontal) {
-            Grid(horizontalSpacing: 0, verticalSpacing: 0) {
+            VStack(alignment: .leading, spacing: 0) {
                 tableRow(header, isHeader: true)
                 ForEach(rows) { row in
                     tableRow(row.cells, isHeader: false)
@@ -480,31 +486,33 @@ private struct MarkdownTableView: View {
     }
 
     private func tableRow(_ cells: [AttributedString], isHeader: Bool) -> some View {
-        GridRow {
+        HStack(alignment: .top, spacing: 0) {
             ForEach(cells.indices, id: \.self) { column in
-                let alignment = stackAlignment(alignments[column])
+                let alignment = cellAlignment(alignments[column])
                 MarkdownInlineText(
-                    text: cells[column], inlineMathWidth: maxColumnWidth - cellPadding * 2, textStyle: .subheadline
+                    text: cells[column], inlineMathWidth: columnWidth - cellPadding * 2, textStyle: .subheadline
                 )
                     .font(isHeader ? .subheadline.weight(.semibold) : .subheadline)
+                    .multilineTextAlignment(alignment.text)
                     .padding(.horizontal, cellPadding)
                     .padding(.vertical, 9)
-                    .frame(minWidth: 70, maxWidth: maxColumnWidth, maxHeight: .infinity, alignment: alignment)
-                    .background(isHeader ? KonturTheme.raised : KonturTheme.surface)
-                    .overlay(alignment: .bottom) {
-                        Rectangle().fill(KonturTheme.line).frame(height: 1)
-                            .allowsHitTesting(false)
-                    }
+                    .frame(width: columnWidth, alignment: alignment.frame)
                     .accessibilityAddTraits(isHeader ? .isHeader : [])
             }
         }
+        .background(isHeader ? KonturTheme.raised : KonturTheme.surface)
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(KonturTheme.line).frame(height: 1)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+        }
     }
 
-    private func stackAlignment(_ alignment: ChatMarkdownBlock.ColumnAlignment) -> Alignment {
+    private func cellAlignment(_ alignment: ChatMarkdownBlock.ColumnAlignment) -> (frame: Alignment, text: TextAlignment) {
         switch alignment {
-        case .leading: .leading
-        case .center: .center
-        case .trailing: .trailing
+        case .leading: (.leading, .leading)
+        case .center: (.center, .center)
+        case .trailing: (.trailing, .trailing)
         }
     }
 }

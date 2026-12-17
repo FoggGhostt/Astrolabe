@@ -232,6 +232,7 @@ enum MarkdownMath {
         "in": "∈", "notin": "∉", "subset": "⊂", "subseteq": "⊆", "supset": "⊃", "supseteq": "⊇", "emptyset": "∅",
         "forall": "∀", "exists": "∃", "neg": "¬", "land": "∧", "lor": "∨", "to": "→", "mapsto": "↦", "leftarrow": "←",
         "rightarrow": "→", "leftrightarrow": "↔", "Rightarrow": "⇒", "Leftarrow": "⇐", "Leftrightarrow": "⇔",
+        "implies": "⟹", "Longrightarrow": "⟹",
         "langle": "⟨", "rangle": "⟩", "lbrace": "{", "rbrace": "}", "vert": "|", "Vert": "‖", "prime": "′", "ldots": "…",
         "dots": "…", "cdots": "⋯", "vdots": "⋮", "ddots": "⋱", "sin": "sin", "cos": "cos", "tan": "tan", "arcsin": "arcsin",
         "arccos": "arccos", "arctan": "arctan", "log": "log", "ln": "ln", "exp": "exp", "lim": "lim", "min": "min", "max": "max",

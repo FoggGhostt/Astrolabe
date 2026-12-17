@@ -13,9 +13,11 @@ enum ChatMathRenderer {
 
     private static let rasterByteLimit = 8 * 1024 * 1024
     private static let registerMathSymbols: Void = {
-        if MTMathAtomFactory.atom(forLatexSymbol: "dots") == nil,
-           let ellipsis = MTMathAtomFactory.atom(forLatexSymbol: "ldots") {
-            MTMathAtomFactory.add(latexSymbol: "dots", value: ellipsis)
+        for (alias, symbol) in [("dots", "ldots"), ("implies", "Longrightarrow")] {
+            if MTMathAtomFactory.atom(forLatexSymbol: alias) == nil,
+               let atom = MTMathAtomFactory.atom(forLatexSymbol: symbol) {
+                MTMathAtomFactory.add(latexSymbol: alias, value: atom)
+            }
         }
     }()
     private static let cache: NSCache<NSString, CacheEntry> = {
