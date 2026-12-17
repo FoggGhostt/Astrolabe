@@ -15,8 +15,15 @@ enum LaTeXPDFTool {
     struct CompilationError: LocalizedError {
         let detail: String
         let log: String
+        let canReviseSource: Bool
 
         var errorDescription: String? { detail }
+
+        init(detail: String, log: String, canReviseSource: Bool = true) {
+            self.detail = detail
+            self.log = log
+            self.canReviseSource = canReviseSource
+        }
     }
 
     fileprivate enum Failure: LocalizedError {
@@ -301,8 +308,11 @@ private final class LaTeXRun: NSObject, WKNavigationDelegate, WKScriptMessageHan
                 return
             }
             finish(.success((data, body["log"] ?? "")))
-        case "error":
-            finish(.failure(LaTeXPDFTool.CompilationError(detail: body["error"] ?? "Ошибка LaTeX.", log: body["log"] ?? "")))
+        case "error", "runtimeError":
+            finish(.failure(LaTeXPDFTool.CompilationError(
+                detail: body["error"] ?? "Ошибка LaTeX.", log: body["log"] ?? "",
+                canReviseSource: body["kind"] == "error"
+            )))
         case "tooLarge":
             finish(.failure(LaTeXPDFTool.Failure.pdfTooLarge))
         default:

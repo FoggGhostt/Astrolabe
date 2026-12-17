@@ -145,7 +145,7 @@ struct AssistantMessageView: View, Equatable {
     private func toolStatus(_ activity: ChatToolActivity) -> some View {
         let status: String = switch activity.status {
         case .running where activity.tool == .webSearch: "Ищу в Google…"
-        case .running where activity.tool == .latexPDF: "Собираю PDF…"
+        case .running where activity.tool == .latexPDF: activity.progress ?? "Собираю PDF…"
         case .running: activity.sources?.isEmpty == false ? "Читаю ссылки…" : "Выполняется…"
         case .completed: "Готово"
         case .failed: "Ошибка"

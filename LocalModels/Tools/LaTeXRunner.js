@@ -161,7 +161,7 @@ window.startLaTeX = async ({ source, mainFile, files, maximumPDFBytes }) => {
             native.postMessage({ kind: "pdf", base64: encode(result.pdf), log: repairNotice + logTail(result.log) });
         }
     } catch (error) {
-        native.postMessage({ kind: "error", error: String(error).slice(0, 1000), log: logTail(recentMessages.join("\n")) });
+        native.postMessage({ kind: "runtimeError", error: String(error).slice(0, 1000), log: logTail(recentMessages.join("\n")) });
     } finally {
         compiler?.terminate();
         compiler = undefined;
