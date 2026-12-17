@@ -518,13 +518,19 @@ private struct ChatMarkdownParser {
 
     private static func linkDestinationEnd(in characters: [Character], at index: Int) -> Int? {
         guard characters[index] == "]", index + 1 < characters.count, characters[index + 1] == "(" else { return nil }
-        var depth = 1
         var cursor = index + 2
+        while cursor < characters.count, cursor - index <= 4_096,
+              characters[cursor].isWhitespace, !characters[cursor].isNewline {
+            cursor += 1
+        }
+        var insideAngleDestination = cursor < characters.count && characters[cursor] == "<"
+        var depth = 1
         while cursor < characters.count, cursor - index <= 4_096, !characters[cursor].isNewline {
             switch characters[cursor] {
             case "\\": cursor += 2; continue
-            case "(": depth += 1
-            case ")":
+            case ">": insideAngleDestination = false
+            case "(" where !insideAngleDestination: depth += 1
+            case ")" where !insideAngleDestination:
                 depth -= 1
                 if depth == 0 { return cursor + 1 }
             default: break
