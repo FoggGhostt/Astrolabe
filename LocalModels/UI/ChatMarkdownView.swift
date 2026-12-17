@@ -1,11 +1,16 @@
 import SwiftUI
 import UIKit
 
+private extension EnvironmentValues {
+    @Entry var wholeMarkdownAnswer: String? = nil
+}
+
 struct ChatMarkdownView: View {
     let text: String
     var showsCodeCopy = true
     var highlightedCode: [CodeSyntaxInput: AttributedString] = [:]
     var bodyTextStyle: Font.TextStyle = .body
+    var selectsAnswerText = false
     @State private var cache = ChatMarkdownCache()
     @State private var inlineMathWidth: CGFloat = 0
 
@@ -18,6 +23,7 @@ struct ChatMarkdownView: View {
             inlineMathWidth: inlineMathWidth,
             bodyTextStyle: bodyTextStyle
         )
+        .environment(\.wholeMarkdownAnswer, selectsAnswerText ? text : nil)
         .font(.system(bodyTextStyle))
         .frame(maxWidth: .infinity, alignment: .leading)
         .onGeometryChange(for: CGFloat.self) { geometry in
@@ -72,10 +78,11 @@ private struct MarkdownBlocksView: View {
     let interactive: Bool
     var inlineMathWidth: CGFloat = 0
     var bodyTextStyle: Font.TextStyle = .body
+    @Environment(\.wholeMarkdownAnswer) private var wholeAnswer
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            ForEach(blocks) { block in
+            ForEach(wholeAnswer == nil ? blocks : ChatMarkdownBlock.joiningAdjacentParagraphs(blocks)) { block in
                 content(of: block)
             }
         }
@@ -96,7 +103,8 @@ private struct MarkdownBlocksView: View {
         case .heading(let level, let text):
             let style = headingStyle(level)
             MarkdownInlineText(
-                text: text, selectable: interactive, inlineMathWidth: inlineMathWidth, textStyle: style
+                text: text, selectable: interactive, inlineMathWidth: inlineMathWidth, textStyle: style,
+                weight: level <= 2 ? .bold : .semibold
             )
             .font(.system(style, weight: level <= 2 ? .bold : .semibold))
             .accessibilityAddTraits(.isHeader)
@@ -204,36 +212,56 @@ private struct MarkdownInlineText: View {
     let text: AttributedString
     let selectable: Bool
     let inlineMathWidth: CGFloat
+    let weight: UIFont.Weight
+    let alignment: NSTextAlignment
+    private let preferredTextStyle: UIFont.TextStyle
+    @Environment(\.wholeMarkdownAnswer) private var wholeAnswer
     @ScaledMetric private var mathPointSize: CGFloat
 
     init(
         text: AttributedString,
         selectable: Bool = true,
         inlineMathWidth: CGFloat = 0,
-        textStyle: Font.TextStyle = .body
+        textStyle: Font.TextStyle = .body,
+        weight: UIFont.Weight = .regular,
+        alignment: NSTextAlignment = .natural
     ) {
         self.text = text
         self.selectable = selectable
         self.inlineMathWidth = inlineMathWidth
-        let pointSize: CGFloat
+        self.weight = weight
+        self.alignment = alignment
+        let metrics: (CGFloat, UIFont.TextStyle)
         switch textStyle {
-        case .title2: pointSize = 22
-        case .title3: pointSize = 20
-        case .subheadline: pointSize = 15
-        default: pointSize = 17
+        case .title2: metrics = (22, .title2)
+        case .title3: metrics = (20, .title3)
+        case .headline: metrics = (17, .headline)
+        case .subheadline: metrics = (15, .subheadline)
+        default: metrics = (17, .body)
         }
-        _mathPointSize = ScaledMetric(wrappedValue: pointSize, relativeTo: textStyle)
+        preferredTextStyle = metrics.1
+        _mathPointSize = ScaledMetric(wrappedValue: metrics.0, relativeTo: textStyle)
     }
 
     @ViewBuilder
     var body: some View {
-        let label = renderedText
-            .lineSpacing(4)
-            .fixedSize(horizontal: false, vertical: true)
-        if allowsTextSelection {
-            label.textSelection(.enabled)
+        if selectable, let wholeAnswer {
+            MarkdownSelectionText(
+                text: text, wholeAnswer: wholeAnswer, textStyle: preferredTextStyle,
+                weight: weight, alignment: alignment, mathPointSize: mathPointSize, inlineMathWidth: inlineMathWidth
+            )
+            .alignmentGuide(.firstTextBaseline) { _ in
+                UIFont.preferredFont(forTextStyle: preferredTextStyle).ascender
+            }
         } else {
-            label
+            let label = renderedText
+                .lineSpacing(4)
+                .fixedSize(horizontal: false, vertical: true)
+            if allowsTextSelection {
+                label.textSelection(.enabled)
+            } else {
+                label
+            }
         }
     }
 
@@ -290,6 +318,7 @@ private struct MarkdownDisplayMath: View {
     let latex: String?
     let fallback: String
     let textStyle: Font.TextStyle
+    @Environment(\.wholeMarkdownAnswer) private var wholeAnswer
     @ScaledMetric private var mathPointSize: CGFloat
 
     init(latex: String?, fallback: String, textStyle: Font.TextStyle) {
@@ -323,11 +352,15 @@ private struct MarkdownDisplayMath: View {
                         Button("Скопировать формулу", systemImage: "doc.on.doc") {
                             UIPasteboard.general.string = latex
                         }
+                        if let wholeAnswer {
+                            Button("Скопировать ответ", systemImage: "doc.on.doc") {
+                                UIPasteboard.general.string = wholeAnswer
+                            }
+                        }
                     }
             } else {
-                Text(verbatim: latex ?? fallback)
+                MarkdownInlineText(text: AttributedString(latex ?? fallback), textStyle: textStyle)
                     .font(.system(textStyle, design: .serif))
-                    .textSelection(.enabled)
             }
         }
         .fixedSize(horizontal: true, vertical: false)
@@ -389,6 +422,7 @@ private struct MarkdownCodeView: View {
     let showsCopy: Bool
     let syntaxInput: CodeSyntaxInput?
     let initialHighlight: AttributedString?
+    @Environment(\.wholeMarkdownAnswer) private var wholeAnswer
     @State private var copyCount = 0
     @State private var lastHighlight: (input: CodeSyntaxInput, text: AttributedString)?
 
@@ -438,12 +472,21 @@ private struct MarkdownCodeView: View {
 
             if !source.isEmpty {
                 ScrollView(.horizontal) {
-                    Text(codeText)
-                        .font(.system(.footnote, design: .monospaced))
-                        .lineSpacing(3)
-                        .textSelection(.enabled)
-                        .fixedSize(horizontal: true, vertical: true)
-                        .padding(12)
+                    Group {
+                        if let wholeAnswer {
+                            MarkdownSelectionText(
+                                text: codeText, wholeAnswer: wholeAnswer, textStyle: .footnote,
+                                monospaced: true, lineSpacing: 3
+                            )
+                        } else {
+                            Text(codeText)
+                                .font(.system(.footnote, design: .monospaced))
+                                .lineSpacing(3)
+                                .textSelection(.enabled)
+                        }
+                    }
+                    .fixedSize(horizontal: true, vertical: true)
+                    .padding(12)
                 }
                 .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
             }
@@ -500,7 +543,8 @@ private struct MarkdownTableView: View {
             ForEach(cells.indices, id: \.self) { column in
                 let alignment = cellAlignment(alignments[column])
                 MarkdownInlineText(
-                    text: cells[column], inlineMathWidth: columnWidth - cellPadding * 2, textStyle: .subheadline
+                    text: cells[column], inlineMathWidth: columnWidth - cellPadding * 2, textStyle: .subheadline,
+                    weight: isHeader ? .semibold : .regular, alignment: alignment.nativeText
                 )
                     .font(isHeader ? .subheadline.weight(.semibold) : .subheadline)
                     .multilineTextAlignment(alignment.text)
@@ -518,11 +562,13 @@ private struct MarkdownTableView: View {
         }
     }
 
-    private func cellAlignment(_ alignment: ChatMarkdownBlock.ColumnAlignment) -> (frame: Alignment, text: TextAlignment) {
+    private func cellAlignment(
+        _ alignment: ChatMarkdownBlock.ColumnAlignment
+    ) -> (frame: Alignment, text: TextAlignment, nativeText: NSTextAlignment) {
         switch alignment {
-        case .leading: (.leading, .leading)
-        case .center: (.center, .center)
-        case .trailing: (.trailing, .trailing)
+        case .leading: (.leading, .leading, .left)
+        case .center: (.center, .center, .center)
+        case .trailing: (.trailing, .trailing, .right)
         }
     }
 }

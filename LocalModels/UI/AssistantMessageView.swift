@@ -1,5 +1,4 @@
 import SwiftUI
-import UIKit
 
 struct AssistantMessageView: View, Equatable {
     let message: ChatMessage
@@ -52,7 +51,8 @@ struct AssistantMessageView: View, Equatable {
             }
 
             if hasAnswer {
-                AssistantAnswerView(text: message.text)
+                ChatMarkdownView(text: message.text, selectsAnswerText: true)
+                    .accessibilityIdentifier("modelAnswer")
             } else if reasoning == nil && isGenerating && message.toolActivity?.status != .running &&
                         message.toolActivity?.searchURL == nil {
                 HStack(spacing: 8) {
@@ -115,76 +115,6 @@ struct AssistantMessageView: View, Equatable {
         .font(.caption)
         .foregroundStyle(KonturTheme.muted)
         .accessibilityIdentifier("chatToolActivity")
-    }
-}
-
-private struct AssistantAnswerView: View {
-    let text: String
-    @State private var selection: Selection?
-
-    private struct Selection: Identifiable {
-        let id = UUID()
-        let text: String
-    }
-
-    var body: some View {
-        ChatMarkdownView(text: text)
-            .accessibilityIdentifier("modelAnswer")
-            .contextMenu {
-                Button("Скопировать ответ", systemImage: "doc.on.doc") {
-                    UIPasteboard.general.string = text
-                }
-                Button("Выделить текст", systemImage: "text.cursor") {
-                    selection = Selection(text: ChatMarkdownBlock.selectableText(from: text))
-                }
-            }
-            .sheet(item: $selection) { selection in
-                AnswerSelectionView(text: selection.text)
-            }
-    }
-}
-
-private struct AnswerSelectionView: View {
-    let text: String
-    @Environment(\.dismiss) private var dismiss
-
-    var body: some View {
-        NavigationStack {
-            SelectableAnswerText(text: text)
-                .background(KonturTheme.background)
-                .navigationTitle("Выделить текст")
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    ToolbarItem(placement: .cancellationAction) {
-                        Button("Готово") { dismiss() }
-                    }
-                }
-        }
-        .tint(KonturTheme.accent)
-    }
-}
-
-private struct SelectableAnswerText: UIViewRepresentable {
-    let text: String
-
-    func makeUIView(context: Context) -> UITextView {
-        let view = UITextView()
-        view.isEditable = false
-        view.isSelectable = true
-        view.font = .preferredFont(forTextStyle: .body)
-        view.adjustsFontForContentSizeCategory = true
-        view.backgroundColor = .clear
-        view.textColor = UIColor(KonturTheme.text)
-        view.tintColor = UIColor(KonturTheme.accent)
-        view.textContainerInset = UIEdgeInsets(top: 16, left: 18, bottom: 24, right: 18)
-        view.textContainer.lineFragmentPadding = 0
-        view.accessibilityIdentifier = "answerSelectionText"
-        view.text = text
-        return view
-    }
-
-    func updateUIView(_ view: UITextView, context: Context) {
-        if view.text != text { view.text = text }
     }
 }
 
