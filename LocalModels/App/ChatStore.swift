@@ -16,6 +16,10 @@ struct ChatMessage: Codable, Equatable, Identifiable {
     private let storedAttachments: [ChatAttachment]?
 
     var attachments: [ChatAttachment] { storedAttachments ?? [] }
+    var fileReferences: [ChatAttachment] {
+        guard let artifact = toolActivity?.artifact else { return attachments }
+        return attachments + [artifact]
+    }
 
     private enum CodingKeys: String, CodingKey {
         case id, role, text, reasoning, reachedContextLimit, toolActivity
@@ -89,12 +93,13 @@ final class ChatStore: ObservableObject {
     @discardableResult
     func send(_ text: String, attachments: [ChatAttachment] = [], using model: InstalledModel?) -> Bool {
         let prompt = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let directLaTeX = ChatToolRunner.canRunLaTeXWithoutModel(request: prompt, attachments: attachments)
         guard !isGenerating, !prompt.isEmpty || !attachments.isEmpty,
-              prompt.isEmpty || model != nil else { return false }
+              prompt.isEmpty || model != nil || directLaTeX else { return false }
 
         let hasReadableAttachment = attachments.contains { $0.extractedText?.isEmpty == false }
         let modelURL: URL?
-        if let model, !prompt.isEmpty || hasReadableAttachment {
+        if !directLaTeX, let model, !prompt.isEmpty || hasReadableAttachment {
             let url = ModelLibrary.fileURL(for: model)
             guard FileManager.default.isReadableFile(atPath: url.path) else {
                 errorMessage = "Файл модели недоступен. Загрузите модель заново."
@@ -112,7 +117,7 @@ final class ChatStore: ObservableObject {
             messages.removeLast()
             return false
         }
-        guard let modelURL else { return true }
+        guard modelURL != nil || directLaTeX else { return true }
 
         let input = modelInput(summarizeAttachmentIn: prompt.isEmpty ? message.id : nil)
         let toolAttachments = messages.reversed().flatMap(\.attachments)
@@ -124,14 +129,15 @@ final class ChatStore: ObservableObject {
         generation = Task {
             do {
                 let replyInput = try await ChatToolRunner.prepareReply(
-                    modelURL: modelURL, messages: input, request: prompt, attachments: toolAttachments
+                    modelURL: modelURL, messages: input, request: prompt, attachments: toolAttachments,
+                    currentAttachments: attachments
                 ) { activity in
                     if generationID == reply.id, let last = messages.indices.last, messages[last].id == reply.id {
                         messages[last].toolActivity = activity
                     }
                 }
                 try Task.checkCancellation()
-                guard let replyInput else {
+                guard let replyInput, let modelURL else {
                     finish(reply.id)
                     return
                 }
@@ -185,9 +191,9 @@ final class ChatStore: ObservableObject {
         }
         history = remaining
 
-        let removedAttachments = removed.messages.flatMap(\.attachments)
+        let removedAttachments = removed.messages.flatMap(\.fileReferences)
         if !removedAttachments.isEmpty {
-            let usedIDs = Set(remaining.flatMap { $0.messages.flatMap(\.attachments).map(\.id) })
+            let usedIDs = Set(remaining.flatMap { $0.messages.flatMap(\.fileReferences).map(\.id) })
             let orphaned = removedAttachments.filter { !usedIDs.contains($0.id) }
             Task { await ChatAttachmentLibrary.remove(orphaned) }
         }
@@ -204,6 +210,9 @@ final class ChatStore: ObservableObject {
             }
             if text.isEmpty, let url = message.toolActivity?.searchURL {
                 text = "Подготовлена ссылка на поиск Google: \(url.absoluteString)"
+            }
+            if text.isEmpty, let artifact = message.toolActivity?.artifact {
+                text = "Собран PDF-файл «\(artifact.name)»."
             }
             let attachments = message.attachments.map {
                 LlamaMessage.Attachment(name: $0.name, text: $0.extractedText, wasTruncated: $0.wasTextTruncated == true)

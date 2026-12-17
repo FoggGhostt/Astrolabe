@@ -270,7 +270,8 @@ struct KonturRootView: View {
             AssistantMessageView(
                 message: message,
                 isGenerating: chat.isGenerating && message.id == chat.messages.last?.id,
-                openAnswerPreview: openAnswerPreview
+                openAnswerPreview: openAnswerPreview,
+                previewAttachment: preview
             )
             .equatable()
         }
@@ -409,7 +410,8 @@ struct KonturRootView: View {
     private func send() {
         guard canSendDraft else { return }
         let selected = selectedModel
-        if !trimmedDraft.isEmpty && selected == nil {
+        if !trimmedDraft.isEmpty, selected == nil,
+           !ChatToolRunner.canRunLaTeXWithoutModel(request: trimmedDraft, attachments: attachmentDraft.attachments) {
             present(.models)
             return
         }

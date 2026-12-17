@@ -5,13 +5,23 @@ enum ChatToolIntent {
         case classify([ChatTool])
         case search(String)
         case read(URL, request: String)
+        case latexPDF(source: String?, engine: String?, requiresSource: Bool)
         case unavailable(ChatTool)
         case missingAddress
     }
 
-    static func route(request: String, messages: [LlamaMessage], enabled: [ChatTool]) -> Route {
+    static func route(
+        request: String, messages: [LlamaMessage], enabled: [ChatTool], hasLaTeXAttachment: Bool = false
+    ) -> Route {
         let current = UserRequest(request)
-        let explicitlyRequested = ChatTool.allCases.filter { current.explicitlyRequests($0) }
+        let latexInput = LaTeXInput.extract(from: request)
+        let pdfRequest = latexInput.map { UserRequest($0.request) } ?? current
+        let hasLaTeXSource = latexInput != nil || hasLaTeXAttachment
+        if pdfRequest.requestsLaTeXPDF(hasSource: hasLaTeXSource) || (hasLaTeXSource && pdfRequest.canOfferLaTeXPDF) {
+            guard enabled.contains(.latexPDF) else { return .unavailable(.latexPDF) }
+            return .latexPDF(source: latexInput?.source, engine: pdfRequest.texEngine, requiresSource: pdfRequest.requiresLaTeXSource)
+        }
+        let explicitlyRequested = ChatTool.allCases.filter { $0 != .latexPDF && current.explicitlyRequests($0) }
         if explicitlyRequested.allSatisfy({ $0 == .webSearch }), let query = current.directSearchQuery {
             return enabled.contains(.webSearch) ? .search(query) : .unavailable(.webSearch)
         }
@@ -51,8 +61,60 @@ enum ChatToolIntent {
             case .runPython: true
             case .fetchURL: canReadSuppliedAddress
             case .webSearch: canOfferSearch
+            case .latexPDF: pdfRequest.canOfferLaTeXPDF
             }
         })
+    }
+
+    static func suppliedLaTeX(in text: String) -> String? {
+        LaTeXInput.extract(from: text)?.source
+    }
+
+    private struct LaTeXInput {
+        let source: String
+        let request: String
+
+        private static let fence = try? NSRegularExpression(
+            pattern: #"(?mi)^[ \t]*(\x60{3,}|~{3,})[ \t]*([a-z0-9_-]*)[^\r\n]*\r?\n([\s\S]*?)^[ \t]*\1[ \t]*(?=\r?$)"#
+        )
+
+        static func extract(from text: String) -> Self? {
+            let matches = fence?.matches(in: text, range: NSRange(text.startIndex..., in: text)) ?? []
+            for match in matches {
+                guard let block = Range(match.range, in: text), let language = Range(match.range(at: 2), in: text),
+                      let content = Range(match.range(at: 3), in: text) else { continue }
+                let source = String(text[content])
+                let format = text[language].lowercased()
+                let hasLaTeXCommand = source.range(
+                    of: #"\\(?:documentclass\b|begin\s*\{|section\s*\{|\[|\(|usepackage\b)"#,
+                    options: .regularExpression
+                ) != nil
+                if format == "latex" || format == "tex" || (format.isEmpty && hasLaTeXCommand) {
+                    return Self(source: source, request: String(text[..<block.lowerBound]) + "\n" + text[block.upperBound...])
+                }
+            }
+
+            guard let start = text.range(
+                of: #"\\(?:documentclass\b|begin\s*\{document\})"#, options: .regularExpression
+            ) else { return nil }
+            let prefix = text[..<start.lowerBound]
+            let onlyComments = prefix.split(whereSeparator: \.isNewline).allSatisfy {
+                let line = $0.trimmingCharacters(in: .whitespaces)
+                return line.isEmpty || line.hasPrefix("%")
+            }
+            let end = text.range(
+                of: #"\\end\s*\{document\}"#, options: .regularExpression, range: start.upperBound..<text.endIndex
+            )?.upperBound ?? text.endIndex
+            let trailingComments = prefix.range(
+                of: #"(?m)^[ \t]*%[^\r\n]*\r?\n(?:(?:[ \t]*%[^\r\n]*)?\r?\n)*[ \t]*\z"#,
+                options: .regularExpression
+            )
+            let beginning = onlyComments ? text.startIndex : trailingComments?.lowerBound ?? start.lowerBound
+            return Self(
+                source: String(text[beginning..<end]),
+                request: String(text[..<beginning]) + "\n" + text[end...]
+            )
+        }
     }
 
     private static func previousLinkRequest(in messages: [LlamaMessage], current: String) -> UserRequest? {
@@ -130,11 +192,47 @@ enum ChatToolIntent {
             return query.isEmpty ? nil : query
         }
 
+        var requiresLaTeXSource: Bool {
+            matches(#"\b(?:прилагаем\w*|приложенн\w*|прикрепл[её]нн\w*|вложени\w*|attached|attachment)\b|\.tex\b|\b(?:из\s+(?:(?:этого|моего|этой|данного|привед[её]нного)\s+)?(?:файл\w*|исходник\w*|код\w*)|from\s+(?:this|my|the\s+provided)\s+(?:file|source|code))\b"#)
+        }
+
+        var texEngine: String? {
+            guard let range = prose.range(of: #"\b(?:xelatex|lualatex|pdflatex)\b"#, options: [.regularExpression, .caseInsensitive]) else {
+                return nil
+            }
+            return prose[range].lowercased()
+        }
+
+        private var blocksLaTeXPDF: Bool {
+            if isAboutCode || matches(#"^\s*(?:как(?:им\s+образом)?\b|how\b|почему\b|why\b|(?:объясни\w*|расскажи\w*|покажи\w*)\s*,?\s*как\b)"#) {
+                return true
+            }
+            return matches(#"\b(?:без\s+(?:pdf|пдф)|не\s+(?:(?:надо|нужно)\s+)?(?:скомпилируй\w*|компилируй\w*|компилировать)|(?:do\s+not|don['’]t)\s+compile)\b"#)
+                || matches(#"\b(?:не\s+(?:(?:надо|нужно)\s+)?(?:сделай\w*|собирай\w*|создавай\w*|делай\w*|генерируй\w*|создавать|собирать|делать|генерировать)|(?:do\s+not|don['’]t)\s+(?:create|generate|make|export|write))\b[^.!?,\n]{0,60}\b(?:pdf|пдф|latex_pdf)\b"#)
+        }
+
+        func requestsLaTeXPDF(hasSource: Bool) -> Bool {
+            guard !blocksLaTeXPDF else { return false }
+            if explicitlyRequests(.latexPDF) { return true }
+            let requestsCreation = matches(#"\b(?:сделай\w*|создай\w*|собери\w*|сгенерируй\w*|сверстай\w*|сформируй\w*|подготовь\w*|оформи\w*|напиши\w*|сохрани\w*|экспортируй\w*|конвертируй\w*|преобразуй\w*|преврати\w*|выдай\w*|пришли\w*|дай|отдай\w*|нужен|хочу|create|make|generate|export|convert|produce|save|render|write|give\s+me|send\s+me|need)\b"#)
+                || matches(#"\b(?:можешь|можете|прошу)\s+(?:мне\s+)?(?:сделать|создать|собрать|сгенерировать|подготовить|сохранить|оформить|написать)\b"#)
+            let requestsCompilation = matches(#"\b(?:собери\w*|скомпилируй\w*|компилируй\w*|(?:можешь|можете|прошу)\s+скомпилировать|compile|typeset)\b"#)
+            let namesPDF = matches(#"\b(?:pdf|пдф)\b"#)
+            let namesTeX = matches(#"\b(?:latex|латех|латекс|тех|текс)\b|\.tex\b"#)
+            return (namesPDF && (requestsCreation || requestsCompilation))
+                || (requestsCompilation && (hasSource || namesTeX))
+        }
+
+        var canOfferLaTeXPDF: Bool {
+            !blocksLaTeXPDF && matches(#"\b(?:результат\s+(?:в|как)|на\s+выходе|выходной\s+формат\s*[:—-]?|output\s+(?:as|in)|output\s+format\s*[:—-]?)\s+(?:pdf|пдф)\b"#)
+        }
+
         func explicitlyRequests(_ tool: ChatTool) -> Bool {
             let names: String = switch tool {
             case .runPython: #"run_python|python"#
             case .webSearch: #"web_search|поиск\w*|google|гугл\w*"#
             case .fetchURL: #"fetch_url|чтени[ея]\s+(?:веб[ -])?(?:страниц\w*|ссыл\w*)|получ(?:е)?ни[ея]\s+ссылк\w*"#
+            case .latexPDF: #"latex_pdf"#
             }
             let command = #"\b(?:use|call|run|execute|вызови\w*|используй\w*|запусти\w*|выбери\w*)\s+(?:the\s+)?[`"«]?(?:\#(names))\b"#
             switch tool {
@@ -142,6 +240,8 @@ enum ChatToolIntent {
                 return matches(command)
             case .fetchURL:
                 return !blocksReading && matches(command)
+            case .latexPDF:
+                return !blocksLaTeXPDF && matches(command)
             case .webSearch:
                 return !blocksSearch && (matches(command) || matches(
                     #"\b(?:найди\w*|поищи\w*|посмотри\w*|открой\w*|search|find|look\s+up)\s+[^.!?\n]*?\b(?:в|через|on|with|using|via)\s+(?:google|гугл\w*)\b|^\s*(?:погугли\b|google\s+)"#

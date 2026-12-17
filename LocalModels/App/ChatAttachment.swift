@@ -19,8 +19,9 @@ struct ChatAttachment: Codable, Equatable, Identifiable, Sendable {
     let extractedText: String?
     let wasTextTruncated: Bool?
     fileprivate let fileExtension: String
+    fileprivate let storageFilename: String?
 
-    var fileURL: URL { ChatAttachmentLibrary.fileURL(for: id, fileExtension: fileExtension) }
+    var fileURL: URL { ChatAttachmentLibrary.fileURL(for: id, fileExtension: fileExtension, storageFilename: storageFilename) }
 
     var isPythonReadable: Bool {
         switch kind {
@@ -41,7 +42,10 @@ actor ChatAttachmentLibrary {
     private static let maximumTextFileBytes = 64 * 1024
     private static let maximumPDFBytes: Int64 = 64 * 1024 * 1024
     private static let maximumPDFPages = 24
-    private static let plainTextExtensions: Set<String> = ["csv", "json", "jsonl", "log", "markdown", "md", "tsv", "txt", "xml", "yaml", "yml"]
+    private static let plainTextExtensions: Set<String> = [
+        "bib", "bst", "cfg", "cls", "csv", "def", "json", "jsonl", "log", "ltx",
+        "markdown", "md", "sty", "tex", "tsv", "txt", "xml", "yaml", "yml"
+    ]
 
     static func importFile(at url: URL) async throws -> ChatAttachment {
         try await shared.copyFile(at: url)
@@ -49,6 +53,10 @@ actor ChatAttachmentLibrary {
 
     static func importPhoto(jpegData: Data, name: String = "Фото.jpg") async throws -> ChatAttachment {
         try await shared.savePhoto(jpegData, name: name)
+    }
+
+    static func storeGeneratedPDF(_ data: Data, filename: String) async throws -> ChatAttachment {
+        try await shared.saveGeneratedPDF(data, filename: filename)
     }
 
     static func pythonInput(for attachment: ChatAttachment) async throws -> String? {
@@ -65,9 +73,14 @@ actor ChatAttachmentLibrary {
         await shared.deleteFiles(for: attachments.map(\.id))
     }
 
-    fileprivate static func fileURL(for id: UUID, fileExtension: String) -> URL {
+    fileprivate static func fileURL(for id: UUID, fileExtension: String, storageFilename: String? = nil) -> URL {
         let safeExtension = Self.safeExtension(fileExtension)
-        let filename = safeExtension.isEmpty ? "payload" : "payload.\(safeExtension)"
+        var filename = safeExtension.isEmpty ? "payload" : "payload.\(safeExtension)"
+        if let storageFilename, !storageFilename.hasPrefix("."), storageFilename.utf8.count <= 240,
+           storageFilename.rangeOfCharacter(from: CharacterSet.controlCharacters.union(CharacterSet(charactersIn: "/\\:"))) == nil,
+           Self.safeExtension((storageFilename as NSString).pathExtension) == safeExtension {
+            filename = storageFilename
+        }
         return directory(for: id).appending(path: filename, directoryHint: .notDirectory)
     }
 
@@ -109,6 +122,23 @@ actor ChatAttachmentLibrary {
         }
     }
 
+    private func saveGeneratedPDF(_ data: Data, filename: String) throws -> ChatAttachment {
+        try Task.checkCancellation()
+        guard Int64(data.count) <= Self.maximumPDFBytes, data.starts(with: Data("%PDF-".utf8)),
+              let document = PDFDocument(data: data), document.pageCount > 0 else {
+            throw ImportError.invalidPDF
+        }
+        return try save { id in
+            let name = Self.displayName(filename, fallback: "Документ.pdf")
+            let file = StoredFile(
+                name: name,
+                kind: .document, types: [.pdf], fileExtension: "pdf", storageFilename: name
+            )
+            try data.write(to: Self.fileURL(for: id, fileExtension: "pdf", storageFilename: name), options: .atomic)
+            return file
+        }
+    }
+
     private func save(_ writeFile: (UUID) throws -> StoredFile) throws -> ChatAttachment {
         try Task.checkCancellation()
         let id = UUID()
@@ -118,7 +148,7 @@ actor ChatAttachmentLibrary {
         do {
             let file = try writeFile(id)
             try Task.checkCancellation()
-            let url = Self.fileURL(for: id, fileExtension: file.fileExtension)
+            let url = Self.fileURL(for: id, fileExtension: file.fileExtension, storageFilename: file.storageFilename)
             let byteCount = Int64(try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0)
             let excerpt = try autoreleasepool { try Self.extractText(from: url, file: file, byteCount: byteCount) }
             try Task.checkCancellation()
@@ -129,7 +159,8 @@ actor ChatAttachmentLibrary {
                 byteCount: byteCount,
                 extractedText: excerpt?.content,
                 wasTextTruncated: excerpt?.wasTruncated == true ? true : nil,
-                fileExtension: file.fileExtension
+                fileExtension: file.fileExtension,
+                storageFilename: file.storageFilename
             )
         } catch {
             try? FileManager.default.removeItem(at: directory)
@@ -328,6 +359,7 @@ actor ChatAttachmentLibrary {
         let kind: ChatAttachment.Kind
         let types: [UTType]
         let fileExtension: String
+        var storageFilename: String? = nil
     }
 
     private struct TextExcerpt {
@@ -380,11 +412,13 @@ actor ChatAttachmentLibrary {
     private enum ImportError: LocalizedError {
         case unsupportedFile
         case invalidPhoto
+        case invalidPDF
 
         var errorDescription: String? {
             switch self {
             case .unsupportedFile: "Не удалось открыть выбранный файл."
             case .invalidPhoto: "Не удалось сохранить снимок камеры."
+            case .invalidPDF: "LaTeX-движок не вернул читаемый PDF с хотя бы одной страницей."
             }
         }
     }

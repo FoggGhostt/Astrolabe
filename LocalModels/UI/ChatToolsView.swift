@@ -80,6 +80,10 @@ struct ChatToolsView: View {
                 Text("При вызове приложение обращается к сайту по указанному адресу.")
                     .font(.caption)
                     .foregroundStyle(KonturTheme.muted)
+            } else if tool == .latexPDF {
+                Text("Вставьте LaTeX или прикрепите .tex и связанные файлы. Готовый PDF появится в чате.")
+                    .font(.caption)
+                    .foregroundStyle(KonturTheme.muted)
             }
         }
         .padding(14)

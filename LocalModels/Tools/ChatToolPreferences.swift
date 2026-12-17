@@ -5,12 +5,14 @@ enum ChatTool: String, CaseIterable, Codable, Sendable {
     case runPython = "run_python"
     case webSearch = "web_search"
     case fetchURL = "fetch_url"
+    case latexPDF = "latex_pdf"
 
     var title: String {
         switch self {
         case .runPython: "Python"
         case .webSearch: "Поиск в интернете"
         case .fetchURL: "Чтение веб-страницы"
+        case .latexPDF: "PDF из LaTeX"
         }
     }
 
@@ -22,6 +24,8 @@ enum ChatTool: String, CaseIterable, Codable, Sendable {
             "Ищет в Google и возвращает заголовки, ссылки и фрагменты результатов. Используй для актуальной информации и явных просьб поискать. Передай в query короткий поисковый запрос по теме."
         case .fetchURL:
             "Читает общедоступную HTTPS-страницу, находит нужные разделы и при необходимости переходит по найденным на странице ссылкам для ответа на запрос."
+        case .latexPDF:
+            "Собирает PDF из вставленного LaTeX или файла .tex и его ресурсов на iPhone. Используй, когда пользователь просит создать PDF. Для готового вложения укажи его точное имя в main_file. Для готового LaTeX передай source. Если документ нужно написать по запросу, укажи null для source и main_file."
         }
     }
 }

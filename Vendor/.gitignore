@@ -3,3 +3,6 @@
 /PyodideRuntime/
 /.pyodide-version
 /.pyodide-build.*/
+/LaTeXRuntime/
+/.latex-version
+/.latex-build.*/

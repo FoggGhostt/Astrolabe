@@ -1,9 +1,11 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct AssistantMessageView: View, Equatable {
     let message: ChatMessage
     let isGenerating: Bool
     let openAnswerPreview: (AnswerPreview) -> Void
+    let previewAttachment: (ChatAttachment) -> Void
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.message == rhs.message && lhs.isGenerating == rhs.isGenerating
@@ -21,6 +23,9 @@ struct AssistantMessageView: View, Equatable {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             if let activity = message.toolActivity {
+                if let artifact = activity.artifact {
+                    pdfCard(artifact)
+                }
                 if let url = activity.searchURL {
                     googleSearchLink(url)
                 } else if let output = activity.output {
@@ -42,12 +47,13 @@ struct AssistantMessageView: View, Equatable {
                     .accessibilityIdentifier("chatToolResult")
                 } else {
                     toolStatus(activity)
-                    if let error = activity.error {
-                        Text(error)
-                            .font(.caption)
-                            .foregroundStyle(KonturTheme.muted)
-                            .textSelection(.enabled)
-                    }
+                }
+                if let error = activity.error {
+                    Text(error)
+                        .font(.caption)
+                        .foregroundStyle(KonturTheme.muted)
+                        .textSelection(.enabled)
+                        .accessibilityIdentifier("chatToolError")
                 }
             }
 
@@ -58,7 +64,7 @@ struct AssistantMessageView: View, Equatable {
             if hasAnswer {
                 PreviewableAnswer(text: message.text, presentAnswerPreview: openAnswerPreview)
             } else if reasoning == nil && isGenerating && message.toolActivity?.status != .running &&
-                        message.toolActivity?.searchURL == nil {
+                        message.toolActivity?.searchURL == nil && message.toolActivity?.artifact == nil {
                 HStack(spacing: 8) {
                     ProgressView().tint(KonturTheme.accent)
                     Text("Подготовка ответа…")
@@ -67,6 +73,7 @@ struct AssistantMessageView: View, Equatable {
                 .foregroundStyle(KonturTheme.muted)
             } else if !isGenerating && message.reachedContextLimit != true &&
                         message.toolActivity?.searchURL == nil &&
+                        message.toolActivity?.artifact == nil &&
                         message.toolActivity?.status != .failed && message.toolActivity?.status != .cancelled {
                 Text("Финальный ответ не был сгенерирован.")
                     .font(.subheadline)
@@ -80,6 +87,42 @@ struct AssistantMessageView: View, Equatable {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func pdfCard(_ attachment: ChatAttachment) -> some View {
+        HStack(spacing: 0) {
+            Button {
+                previewAttachment(attachment)
+            } label: {
+                HStack(spacing: 9) {
+                    Image(systemName: "doc.richtext")
+                        .foregroundStyle(KonturTheme.accent)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(attachment.name)
+                            .font(.subheadline.weight(.semibold))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Text(KonturTheme.sizeLabel(attachment.byteCount))
+                            .font(.caption)
+                            .foregroundStyle(KonturTheme.muted)
+                    }
+                }
+                .padding(10)
+                .contentShape(Rectangle())
+            }
+            .accessibilityLabel("Открыть PDF: \(attachment.name)")
+            .accessibilityIdentifier("openGeneratedPDF")
+            ShareLink(item: GeneratedPDFShare(attachment: attachment), preview: SharePreview(attachment.name)) {
+                Image(systemName: "square.and.arrow.up")
+                    .frame(width: 44, height: 44)
+                    .foregroundStyle(KonturTheme.accent)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityLabel("Поделиться PDF")
+            .accessibilityIdentifier("shareGeneratedPDF")
+        }
+        .buttonStyle(.plain)
+        .background(KonturTheme.raised, in: RoundedRectangle(cornerRadius: 12))
     }
 
     private func googleSearchLink(_ url: URL) -> some View {
@@ -102,6 +145,7 @@ struct AssistantMessageView: View, Equatable {
     private func toolStatus(_ activity: ChatToolActivity) -> some View {
         let status: String = switch activity.status {
         case .running where activity.tool == .webSearch: "Ищу в Google…"
+        case .running where activity.tool == .latexPDF: "Собираю PDF…"
         case .running: activity.sources?.isEmpty == false ? "Читаю ссылки…" : "Выполняется…"
         case .completed: "Готово"
         case .failed: "Ошибка"
@@ -119,6 +163,17 @@ struct AssistantMessageView: View, Equatable {
         .font(.caption)
         .foregroundStyle(KonturTheme.muted)
         .accessibilityIdentifier("chatToolActivity")
+    }
+}
+
+private struct GeneratedPDFShare: Transferable {
+    let attachment: ChatAttachment
+
+    static var transferRepresentation: some TransferRepresentation {
+        FileRepresentation(exportedContentType: .pdf) { file in
+            SentTransferredFile(file.attachment.fileURL)
+        }
+        .suggestedFileName { $0.attachment.name }
     }
 }
 

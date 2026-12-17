@@ -14,29 +14,47 @@ struct ChatToolActivity: Codable, Equatable {
     var output: String?
     var searchURL: URL?
     var sources: [URL]?
+    var artifact: ChatAttachment?
 }
 
 @MainActor
 enum ChatToolRunner {
+    static func canRunLaTeXWithoutModel(request: String, attachments: [ChatAttachment]) -> Bool {
+        let hasAttachment = !laTeXFiles(in: attachments).isEmpty
+        let route = ChatToolIntent.route(
+            request: request, messages: [], enabled: [.latexPDF], hasLaTeXAttachment: hasAttachment
+        )
+        guard case .latexPDF(let source, _, let requiresSource) = route else { return false }
+        return source != nil || hasAttachment || requiresSource
+    }
+
     static func prepareReply(
-        modelURL: URL,
+        modelURL: URL?,
         messages: [LlamaMessage],
         request: String,
         attachments: [ChatAttachment],
+        currentAttachments: [ChatAttachment]? = nil,
         update: (ChatToolActivity) -> Void
     ) async throws -> [LlamaMessage]? {
         let preferences = ChatToolPreferences.shared
         guard !request.isEmpty, messages.last?.role == "user" else { return messages }
         try Task.checkCancellation()
+        let pdfAttachments = currentAttachments ?? attachments
         let call: Call
         let taskRequest: String
-        switch ChatToolIntent.route(request: request, messages: messages, enabled: preferences.enabledTools) {
+        switch ChatToolIntent.route(
+            request: request, messages: messages, enabled: preferences.enabledTools,
+            hasLaTeXAttachment: !laTeXFiles(in: pdfAttachments).isEmpty
+        ) {
         case .search(let query):
             call = .search(query)
             taskRequest = request
         case .read(let url, let goal):
             call = .fetch(url.absoluteString)
             taskRequest = goal
+        case .latexPDF(let source, let engine, let requiresSource):
+            call = .latexPDF(source: source, mainFile: nil, engine: engine, requiresSource: requiresSource)
+            taskRequest = request
         case .unavailable(let tool):
             update(ChatToolActivity(tool: tool, status: .failed, error: "Включи «\(tool.title)» в разделе «Инструменты»."))
             return nil
@@ -44,10 +62,10 @@ enum ChatToolRunner {
             update(ChatToolActivity(tool: .fetchURL, status: .failed, error: "Пришли HTTPS-ссылку на страницу."))
             return nil
         case .classify(let tools):
-            guard !tools.isEmpty else { return messages }
+            guard !tools.isEmpty, let modelURL else { return messages }
             let prompt = selectionPrompt(
                 tools: tools, preferences: preferences,
-                request: request, attachments: attachments
+                request: request, attachments: attachments, pdfAttachments: pdfAttachments
             )
             let response: String
             do {
@@ -81,7 +99,8 @@ enum ChatToolRunner {
         update(ChatToolActivity(tool: tool, status: .running))
         do {
             let output = try await run(
-                call, modelURL: modelURL, request: taskRequest, attachments: attachments, update: update
+                call, modelURL: modelURL, request: taskRequest, messages: messages,
+                attachments: attachments, pdfAttachments: pdfAttachments, update: update
             )
             try Task.checkCancellation()
             switch output {
@@ -102,9 +121,23 @@ enum ChatToolRunner {
             case .web(let reading):
                 update(ChatToolActivity(tool: tool, status: .completed, output: reading.output, sources: reading.sources))
                 return withResult(reading.evidence, from: tool, messages: messages, userRequest: taskRequest)
+            case .pdf(let result):
+                let artifact = try await ChatAttachmentLibrary.storeGeneratedPDF(result.data, filename: result.filename)
+                if Task.isCancelled {
+                    await ChatAttachmentLibrary.remove(artifact)
+                    throw CancellationError()
+                }
+                let summary = "Движок \(result.engine)."
+                let log = result.log.isEmpty ? summary : "\(summary)\n\n\(result.log)"
+                update(ChatToolActivity(tool: tool, status: .completed, output: log, artifact: artifact))
+                return nil
             }
         } catch {
             try Task.checkCancellation()
+            if let error = error as? LaTeXPDFTool.CompilationError, !error.log.isEmpty {
+                update(ChatToolActivity(tool: tool, status: .failed, error: error.detail, output: error.log))
+                return nil
+            }
             update(ChatToolActivity(tool: tool, status: .failed, error: excerpt(error.localizedDescription, limit: 500)))
             guard tool == .runPython, let turn = messages.last,
                   turn.attachments.contains(where: { $0.text?.isEmpty == false }) else { return nil }
@@ -122,7 +155,8 @@ enum ChatToolRunner {
         tools: [ChatTool],
         preferences: ChatToolPreferences,
         request: String,
-        attachments: [ChatAttachment]
+        attachments: [ChatAttachment],
+        pdfAttachments: [ChatAttachment]
     ) -> LlamaMessage {
         let definitions = tools.map { tool in
             "\(tool.rawValue)\n\(preferences.description(for: tool))\nФормат: \(tool.requestExample)"
@@ -132,6 +166,12 @@ enum ChatToolRunner {
             let names = attachments.lazy.filter(\.isPythonReadable).prefix(8).map(\.name)
             if !names.isEmpty {
                 context.append(.init(name: "Имена текстовых вложений, доступных Python", text: names.joined(separator: "\n")))
+            }
+        }
+        if tools.contains(.latexPDF) {
+            let names = laTeXFiles(in: pdfAttachments).prefix(8).map(\.name)
+            if !names.isEmpty {
+                context.append(.init(name: "Файлы LaTeX в текущем сообщении", text: names.joined(separator: "\n")))
             }
         }
         context.append(.init(name: "Последний запрос пользователя", text: excerpt(request, limit: 4000)))
@@ -154,13 +194,16 @@ enum ChatToolRunner {
         case text(String)
         case search(query: String, results: [GoogleWebSearch.Result])
         case web(WebPageNavigation.Result)
+        case pdf(LaTeXPDFTool.Result)
     }
 
     private static func run(
         _ call: Call,
-        modelURL: URL,
+        modelURL: URL?,
         request: String,
+        messages: [LlamaMessage],
         attachments: [ChatAttachment],
+        pdfAttachments: [ChatAttachment],
         update: (ChatToolActivity) -> Void
     ) async throws -> Output {
         switch call {
@@ -183,6 +226,7 @@ enum ChatToolRunner {
             guard !results.isEmpty else { throw InputError.noSearchResults }
             return .search(query: normalizedQuery, results: results)
         case .fetch(let url):
+            guard let modelURL else { throw InputError.modelRequired }
             let reading = try await WebPageNavigation.read(
                 start: url,
                 request: request,
@@ -194,7 +238,92 @@ enum ChatToolRunner {
                 try await LlamaRuntime.shared.generateToolRequest(modelURL: modelURL, message: message, grammar: grammar)
             }
             return .web(reading)
+        case .latexPDF(let source, let mainFile, let engine, let requiresSource):
+            let result = try await compilePDF(
+                source: source, mainFile: mainFile, engine: engine, requiresSource: requiresSource,
+                modelURL: modelURL, request: request, messages: messages, assets: pdfAttachments
+            )
+            return .pdf(result)
         }
+    }
+
+    private static func compilePDF(
+        source: String?, mainFile: String?, engine: String?, requiresSource: Bool,
+        modelURL: URL?, request: String, messages: [LlamaMessage], assets: [ChatAttachment]
+    ) async throws -> LaTeXPDFTool.Result {
+        if let source {
+            guard mainFile == nil else { throw InputError.conflictingLaTeXInputs }
+            guard !source.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw InputError.missingLaTeXSource
+            }
+            return try await LaTeXPDFTool.compile(source: source, mainFile: nil, assets: assets, engine: engine)
+        }
+
+        let files = laTeXFiles(in: assets)
+        let requestedFiles = files.filter { file in
+            if let mainFile {
+                return file.name.compare(mainFile, options: .caseInsensitive) == .orderedSame
+            }
+            let name = NSRegularExpression.escapedPattern(for: file.name)
+            let pattern = #"(?<![\p{L}\p{N}_.-])\#(name)(?![\p{L}\p{N}_.-])"#
+            return request.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil
+        }
+        let namesTeXFile = request.range(of: #"[\p{L}\p{N}_-]\.tex\b"#, options: [.regularExpression, .caseInsensitive]) != nil
+        if requestedFiles.isEmpty, mainFile != nil || namesTeXFile { throw InputError.missingLaTeXSource }
+        let candidates = requestedFiles.isEmpty ? files : requestedFiles
+        if candidates.count > 1 { throw InputError.ambiguousLaTeXFiles }
+        if let file = candidates.first {
+            return try await LaTeXPDFTool.compile(source: nil, mainFile: file.name, assets: assets, engine: engine)
+        }
+        guard !requiresSource else { throw InputError.missingLaTeXSource }
+        guard let modelURL else { throw InputError.modelRequired }
+        try LaTeXPDFTool.validateEngine(engine)
+        let draft = try await draftLaTeX(modelURL: modelURL, messages: messages, request: request)
+        return try await LaTeXPDFTool.compile(source: draft, mainFile: nil, assets: assets, engine: "pdflatex")
+    }
+
+    private static func laTeXFiles(in attachments: [ChatAttachment]) -> [ChatAttachment] {
+        attachments.filter { $0.kind == .document && ($0.name as NSString).pathExtension.lowercased() == "tex" }
+    }
+
+    private static func draftLaTeX(
+        modelURL: URL, messages: [LlamaMessage], request: String
+    ) async throws -> String {
+        let last = messages.last
+        let prompt = LlamaMessage(
+            role: "user",
+            content: #"""
+            Create a complete LaTeX document for the user’s PDF request. Output only LaTeX, starting with
+            \documentclass and ending with \end{document}. Use the requested language or the user's language.
+            If the user refers
+            to earlier material in this conversation, use that material. Keep the document self-contained
+            except for attached files the user wants included. Escape LaTeX special characters in normal
+            text. Use ordinary TeX Live packages such as amsmath, geometry, graphicx, booktabs, and hyperref
+            only as needed. The compiler is pdfLaTeX. For Russian text load \usepackage{cmap},
+            \usepackage[T2A]{fontenc}, \usepackage[utf8]{inputenc}, \usepackage[russian]{babel}, then
+            \usepackage{libertinus-type1}. Use regular LaTeX math commands for symbols.
+            Avoid commands that run external programs or download files.
+
+            User request:
+            \#(last?.content ?? request)
+            """#,
+            attachments: last?.attachments ?? []
+        )
+        var response = ""
+        for try await chunk in LlamaRuntime.shared.generate(
+            modelURL: modelURL, messages: Array(messages.dropLast()) + [prompt], maxTokens: 4096
+        ) {
+            try Task.checkCancellation()
+            response.append(chunk)
+        }
+        try Task.checkCancellation()
+        guard let source = ChatToolIntent.suppliedLaTeX(in: response),
+              source.range(of: #"\\documentclass\b"#, options: .regularExpression) != nil,
+              source.range(of: #"\\begin\s*\{document\}"#, options: .regularExpression) != nil,
+              source.range(of: #"\\end\s*\{document\}"#, options: .regularExpression) != nil else {
+            throw InputError.incompleteLaTeX
+        }
+        return source
     }
 
     private static func withResult(
@@ -257,6 +386,7 @@ enum ChatToolRunner {
         case python(code: String, input: String?, attachment: String?)
         case search(String)
         case fetch(String)
+        case latexPDF(source: String?, mainFile: String?, engine: String?, requiresSource: Bool)
 
         var tool: ChatTool? {
             switch self {
@@ -264,11 +394,14 @@ enum ChatToolRunner {
             case .python: .runPython
             case .search: .webSearch
             case .fetch: .fetchURL
+            case .latexPDF: .latexPDF
             }
         }
 
         private enum CodingKeys: String, CodingKey {
             case tool, code, input, attachment, query, url
+            case source, engine
+            case mainFile = "main_file"
         }
 
         init(from decoder: any Decoder) throws {
@@ -286,6 +419,13 @@ enum ChatToolRunner {
                 self = try .search(fields.decode(String.self, forKey: .query))
             case ChatTool.fetchURL.rawValue:
                 self = try .fetch(fields.decode(String.self, forKey: .url))
+            case ChatTool.latexPDF.rawValue:
+                self = try .latexPDF(
+                    source: fields.decodeIfPresent(String.self, forKey: .source),
+                    mainFile: fields.decodeIfPresent(String.self, forKey: .mainFile),
+                    engine: fields.decodeIfPresent(String.self, forKey: .engine),
+                    requiresSource: false
+                )
             default:
                 throw DecodingError.dataCorruptedError(forKey: .tool, in: fields, debugDescription: "Unknown chat tool")
             }
@@ -296,12 +436,22 @@ enum ChatToolRunner {
         case conflictingInputs
         case attachmentUnavailable
         case noSearchResults
+        case conflictingLaTeXInputs
+        case missingLaTeXSource
+        case ambiguousLaTeXFiles
+        case incompleteLaTeX
+        case modelRequired
 
         var errorDescription: String? {
             switch self {
             case .conflictingInputs: "Укажи либо входные данные, либо одно вложение."
             case .attachmentUnavailable: "Не удалось получить текст вложения. Проверь имя файла и наличие текстового слоя в PDF."
             case .noSearchResults: "В выдаче Google не нашлось результатов. Попробуй уточнить запрос."
+            case .conflictingLaTeXInputs: "Укажи либо вставленный LaTeX, либо главный файл .tex."
+            case .missingLaTeXSource: "Приложи нужный файл .tex к сообщению или вставь исходник LaTeX."
+            case .ambiguousLaTeXFiles: "В сообщении несколько файлов .tex. Укажи точное имя главного файла."
+            case .incompleteLaTeX: "Модель не закончила документ LaTeX. Уточни задачу или приложи готовый файл .tex."
+            case .modelRequired: "Выбери модель, чтобы она подготовила исходник LaTeX, или приложи готовый файл .tex."
             }
         }
     }
@@ -313,6 +463,7 @@ private extension ChatTool {
         case .runPython: #"{"tool":"run_python","code":"print(6 * 7)","input":null,"attachment":null}"#
         case .webSearch: #"{"tool":"web_search","query":"запрос для поиска"}"#
         case .fetchURL: #"{"tool":"fetch_url","url":"https://example.com/"}"#
+        case .latexPDF: #"{"tool":"latex_pdf","source":null,"main_file":"main.tex","engine":null}"#
         }
     }
 
@@ -324,6 +475,8 @@ private extension ChatTool {
             #""\"web_search\"" ws "," ws "\"query\"" ws ":" ws string"#
         case .fetchURL:
             #""\"fetch_url\"" ws "," ws "\"url\"" ws ":" ws string"#
+        case .latexPDF:
+            #""\"latex_pdf\"" ws "," ws "\"source\"" ws ":" ws nullable ws "," ws "\"main_file\"" ws ":" ws nullable ws "," ws "\"engine\"" ws ":" ws nullable"#
         }
     }
 }
