@@ -230,11 +230,21 @@ private struct MarkdownInlineText: View {
         let label = renderedText
             .lineSpacing(4)
             .fixedSize(horizontal: false, vertical: true)
-        if selectable {
+        if allowsTextSelection {
             label.textSelection(.enabled)
         } else {
             label
         }
+    }
+
+    private var allowsTextSelection: Bool {
+        if #available(iOS 27, *) {
+            // The system's range selection gestures can compete with inline link taps.
+            return selectable && !text.runs.contains {
+                $0[AttributeScopes.FoundationAttributes.LinkAttribute.self] != nil
+            }
+        }
+        return selectable
     }
 
     private var renderedText: Text {
