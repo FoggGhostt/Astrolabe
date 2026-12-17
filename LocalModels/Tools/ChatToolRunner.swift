@@ -110,15 +110,17 @@ enum ChatToolRunner {
                 update(ChatToolActivity(tool: tool, status: .completed, output: result))
                 return withResult(result, from: tool, messages: messages)
             case .search(let query, let results):
-                let evidence = results.map { result in
-                    [result.title, result.url.absoluteString, result.snippet]
-                        .filter { !$0.isEmpty }.joined(separator: "\n")
+                let summary = results.map { result in
+                    [result.title, result.snippet].filter { !$0.isEmpty }.joined(separator: "\n")
                 }.joined(separator: "\n\n")
-                let searchOutput = "Запрос: \(query)\n\n\(evidence)"
+                let evidence = results.map { result in
+                    let heading = result.url.map { ChatMarkdownLinks.citation(title: result.title, url: $0) } ?? result.title
+                    return [heading, result.snippet].filter { !$0.isEmpty }.joined(separator: "\n")
+                }.joined(separator: "\n\n")
                 update(ChatToolActivity(
-                    tool: tool, status: .completed, output: searchOutput, sources: results.map(\.url)
+                    tool: tool, status: .completed, output: "Запрос: \(query)\n\n\(summary)", sources: results.compactMap(\.url)
                 ))
-                return withResult(searchOutput, from: tool, messages: messages, userRequest: taskRequest)
+                return withResult("Запрос: \(query)\n\n\(evidence)", from: tool, messages: messages, userRequest: taskRequest)
             case .web(let reading):
                 update(ChatToolActivity(tool: tool, status: .completed, output: reading.output, sources: reading.sources))
                 return withResult(reading.evidence, from: tool, messages: messages, userRequest: taskRequest)
@@ -440,7 +442,7 @@ enum ChatToolRunner {
         case .fetchURL:
             "Cite the specific page or section containing each fact. Preserve the wording of formulas, including coefficients and parentheses."
         case .webSearch:
-            "Cite the exact URLs from the search results that support the answer. If the excerpts do not provide enough information, say so."
+            "Cite supporting results by copying their Markdown links, in the form [short source title](<exact URL>). Keep the destination unchanged. Cite only links supplied in the results. If the excerpts do not provide enough information, say so."
         default:
             "Include any URLs used as sources."
         }

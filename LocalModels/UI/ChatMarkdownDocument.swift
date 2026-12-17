@@ -219,11 +219,12 @@ private struct ChatMarkdownParser {
             return formatted
         }
 
-        let math = Self.replaceInlineMath(in: text)
-        var formatted = (try? AttributedString(
+        let math = Self.prepareInlineMarkdown(text)
+        let markdown = (try? AttributedString(
             markdown: math.source,
             options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
         )) ?? AttributedString(math.source)
+        var formatted = ChatMarkdownLinks.compactRawLinks(in: markdown)
         let unsupportedLinks = formatted.runs.compactMap { run -> Range<AttributedString.Index>? in
             guard let link = run[AttributeScopes.FoundationAttributes.LinkAttribute.self],
                   !["http", "https", "mailto"].contains(link.scheme?.lowercased() ?? "") else { return nil }
@@ -401,13 +402,15 @@ private struct ChatMarkdownParser {
         let source: String
     }
 
-    private static func replaceInlineMath(in text: String) -> (source: String, replacements: [InlineMathReplacement]) {
-        guard text.contains("$") || text.contains("\\(") || text.contains("\\[") else { return (text, []) }
+    private static func prepareInlineMarkdown(_ text: String) -> (source: String, replacements: [InlineMathReplacement]) {
+        let citations = ChatMarkdownLinks.citationRepairs(in: text)
+        guard !citations.isEmpty || text.contains("$") || text.contains("\\(") || text.contains("\\[") else { return (text, []) }
         let characters = Array(text)
         var index = 0
         var source = ""
         var replacements: [InlineMathReplacement] = []
         var inlineCodeLength: Int?
+        var bracketDepth = 0
         var adjacentMathStart: Int?
         var marker: UUID?
         while index < characters.count {
@@ -434,10 +437,19 @@ private struct ChatMarkdownParser {
                 adjacentMathStart = index
                 continue
             }
-            if inlineCodeLength == nil, let end = linkDestinationEnd(in: characters, at: index) {
-                source.append(contentsOf: characters[index..<end])
-                index = end
-                continue
+            if inlineCodeLength == nil {
+                if characters[index] == "]" { bracketDepth = max(0, bracketDepth - 1) }
+                if let end = linkDestinationEnd(in: characters, at: index) {
+                    source.append(contentsOf: characters[index..<end])
+                    index = end
+                    continue
+                }
+                if bracketDepth == 0, let citation = citations[index] {
+                    source.append(citation.markdown)
+                    index = citation.end
+                    continue
+                }
+                if characters[index] == "[" { bracketDepth += 1 }
             }
             if inlineCodeLength == nil, characters[index] == "\\", index + 1 < characters.count {
                 // Preserve unfinished math markers while the rest of the response is still streaming.

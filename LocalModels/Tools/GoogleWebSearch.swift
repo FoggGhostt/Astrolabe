@@ -6,7 +6,7 @@ import WebKit
 enum GoogleWebSearch {
     struct Result: Sendable {
         let title: String
-        let url: URL
+        let url: URL?
         let snippet: String
     }
 
@@ -19,9 +19,9 @@ enum GoogleWebSearch {
 
     private static func resolvingGoogleLinks(in results: [Result]) async throws -> [Result] {
         try Task.checkCancellation()
-        let redirects = results.indices.filter { index in
-            let url = results[index].url
-            return url.host()?.lowercased() == "www.google.com" && url.path == "/goto"
+        let redirects = results.enumerated().compactMap { index, result -> (Int, URL)? in
+            guard let url = result.url, ChatMarkdownLinks.isGoogleRedirect(url) else { return nil }
+            return (index, url)
         }
         guard !redirects.isEmpty else { return results }
 
@@ -29,21 +29,36 @@ enum GoogleWebSearch {
         defer { session.invalidateAndCancel() }
         var resolved = results
         await withTaskGroup(of: (Int, URL?).self) { group in
-            for index in redirects {
-                let url = results[index].url
+            for (index, url) in redirects {
                 group.addTask { (index, await WebChatTools.redirectLocation(at: url, using: session)) }
             }
             for await (index, destination) in group {
-                guard let destination, destination.host()?.lowercased() != "www.google.com",
-                      let components = URLComponents(url: destination, resolvingAgainstBaseURL: true),
-                      GoogleSearchPage.isPublicHTTPS(components) else { continue }
                 let original = results[index]
-                resolved[index] = Result(title: original.title, url: destination, snippet: original.snippet)
+                let url = destination.flatMap { sourceURL($0) }
+                resolved[index] = Result(title: original.title, url: url, snippet: original.snippet)
             }
         }
         try Task.checkCancellation()
         var seen = Set<URL>()
-        return resolved.filter { seen.insert($0.url).inserted }
+        return resolved.filter {
+            guard let url = $0.url else { return true }
+            var components = URLComponents(url: url, resolvingAgainstBaseURL: true)
+            components?.fragment = nil
+            return seen.insert(components?.url ?? url).inserted
+        }
+    }
+
+    private static func sourceURL(_ destination: URL) -> URL? {
+        guard !ChatMarkdownLinks.isGoogleRedirect(destination),
+              destination.absoluteString.utf8.count <= 2_048,
+              let components = URLComponents(url: destination, resolvingAgainstBaseURL: true),
+              GoogleSearchPage.isPublicHTTPS(components) else { return nil }
+        let host = destination.host()?.lowercased()
+        if host == "consent.google.com" || host == "sorry.google.com" { return nil }
+        if host == "www.google.com" || host == "google.com",
+           let first = destination.path.split(separator: "/").first,
+           ["search", "sorry", "consent", "aclk", "imgres"].contains(first) { return nil }
+        return destination
     }
 }
 

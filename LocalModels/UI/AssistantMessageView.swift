@@ -32,7 +32,10 @@ struct AssistantMessageView: View, Equatable {
                     DisclosureGroup {
                         if let sources = activity.sources, !sources.isEmpty {
                             ForEach(sources, id: \.self) { source in
-                                Link(source.absoluteString.removingPercentEncoding ?? source.absoluteString, destination: source)
+                                let title = activity.tool == .webSearch
+                                    ? ChatMarkdownLinks.label(for: source)
+                                    : source.absoluteString.removingPercentEncoding ?? source.absoluteString
+                                Link(title, destination: source)
                                     .font(.caption)
                             }
                         }
