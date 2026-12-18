@@ -67,6 +67,44 @@ struct KonturPanel: ViewModifier {
     }
 }
 
+struct KonturNavigationBar: ViewModifier {
+    let title: String
+    var showsLargeTitle = true
+
+    func body(content: Content) -> some View {
+        content
+            .navigationTitle(title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar(.visible, for: .navigationBar)
+            .toolbarBackground(KonturTheme.background, for: .navigationBar)
+            .toolbarBackground(.visible, for: .navigationBar)
+            .toolbar {
+                if showsLargeTitle {
+                    ToolbarItem(placement: .principal) {
+                        Color.clear
+                            .frame(width: 1, height: 1)
+                            .accessibilityHidden(true)
+                    }
+                }
+            }
+            .safeAreaInset(edge: .top, spacing: 0) {
+                if showsLargeTitle {
+                    Text(title)
+                        .font(.largeTitle.weight(.bold))
+                        .foregroundStyle(KonturTheme.text)
+                        .frame(maxWidth: 720, alignment: .leading)
+                        .padding(.horizontal, 18)
+                        .frame(maxWidth: .infinity)
+                        .padding(.top, 4)
+                        .padding(.bottom, 12)
+                        .background(KonturTheme.background)
+                        .accessibilityAddTraits(.isHeader)
+                        .accessibilityIdentifier("pageTitle")
+                }
+            }
+    }
+}
+
 struct OrbitMark: View {
     let isCompact: Bool
 

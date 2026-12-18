@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 
 struct AssistantMessageView: View, Equatable {
@@ -6,6 +7,7 @@ struct AssistantMessageView: View, Equatable {
     let isGenerating: Bool
     let openAnswerPreview: (AnswerPreview) -> Void
     let previewAttachment: (ChatAttachment) -> Void
+    @State private var copyCount = 0
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.message == rhs.message && lhs.isGenerating == rhs.isGenerating
@@ -87,6 +89,31 @@ struct AssistantMessageView: View, Equatable {
                 Text("Достигнут предел контекста. Ответ может быть неполным.")
                     .font(.caption)
                     .foregroundStyle(KonturTheme.muted)
+            }
+
+            if hasAnswer && !isGenerating {
+                Button {
+                    UIPasteboard.general.string = message.text
+                    copyCount += 1
+                } label: {
+                    Label(copyCount > 0 ? "Скопировано" : "Копировать", systemImage: copyCount > 0 ? "checkmark" : "doc.on.doc")
+                        .font(.caption)
+                        .foregroundStyle(copyCount > 0 ? KonturTheme.green : KonturTheme.muted)
+                        .frame(minHeight: 44, alignment: .leading)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(copyCount > 0 ? "Ответ скопирован" : "Скопировать ответ")
+                .accessibilityIdentifier("copyChatAnswer")
+                .task(id: copyCount) {
+                    guard copyCount > 0 else { return }
+                    do {
+                        try await Task.sleep(for: .seconds(1.7))
+                        copyCount = 0
+                    } catch {
+                        // Повторное копирование или закрытие чата отменяет предыдущий таймер.
+                    }
+                }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)

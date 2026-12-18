@@ -16,7 +16,6 @@ struct HubCatalogView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 10) {
-                ModelDeviceMemorySummary(device: device)
                 switch phase {
                 case .loading:
                     ProgressView("Загрузка каталога…")
@@ -57,6 +56,7 @@ struct HubCatalogView: View {
             .frame(maxWidth: .infinity)
         }
         .background(KonturTheme.background.ignoresSafeArea())
+        .scrollBounceBehavior(.always)
         .scrollDismissesKeyboard(.interactively)
         .safeAreaInset(edge: .bottom, spacing: 0) {
             HubSearchBar(
@@ -66,8 +66,7 @@ struct HubCatalogView: View {
                 identifier: "hubSearchInput"
             )
         }
-        .navigationTitle("Hugging Face")
-        .navigationBarTitleDisplayMode(.large)
+        .modifier(KonturNavigationBar(title: "Hugging Face"))
         .onAppear { device = .current }
         .task(id: SearchRequest(term: searchTerm, retry: retryNumber)) {
             await load(term: searchTerm)
@@ -231,7 +230,6 @@ private struct HubRepositoryView: View {
                         ModelToolSupportBadge(support: repository.toolSupport)
                     }
                 }
-                ModelDeviceMemorySummary(device: device)
                 switch phase {
                 case .loading:
                     ProgressView("Загрузка списка файлов…")
@@ -252,6 +250,7 @@ private struct HubRepositoryView: View {
             .frame(maxWidth: .infinity)
         }
         .background(KonturTheme.background.ignoresSafeArea())
+        .scrollBounceBehavior(.always)
         .scrollDismissesKeyboard(.interactively)
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if case .results(let files) = phase, !files.isEmpty {
@@ -263,8 +262,7 @@ private struct HubRepositoryView: View {
                 )
             }
         }
-        .navigationTitle("Файлы модели")
-        .navigationBarTitleDisplayMode(.inline)
+        .modifier(KonturNavigationBar(title: "Файлы модели", showsLargeTitle: false))
         .onAppear { device = .current }
         .task(id: retryNumber) {
             await loadFiles()
@@ -411,6 +409,23 @@ private struct HubSearchBar: View {
     @FocusState private var searchFocused: Bool
 
     var body: some View {
+        HStack(spacing: 8) {
+            searchField
+            if searchFocused {
+                KonturIconButton(title: "Скрыть клавиатуру", icon: "keyboard.chevron.compact.down") {
+                    searchFocused = false
+                }
+                .accessibilityIdentifier("hubDismissKeyboard")
+            }
+        }
+        .frame(maxWidth: 720)
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 18)
+        .padding(.vertical, 8)
+        .background(KonturTheme.background)
+    }
+
+    private var searchField: some View {
         HStack(spacing: 10) {
             Image(systemName: "magnifyingglass")
                 .foregroundStyle(KonturTheme.accent)
@@ -438,11 +453,6 @@ private struct HubSearchBar: View {
         .padding(.horizontal, 13)
         .frame(minHeight: 48)
         .modifier(KonturPanel(cornerRadius: 17))
-        .frame(maxWidth: 720)
-        .frame(maxWidth: .infinity)
-        .padding(.horizontal, 18)
-        .padding(.vertical, 8)
-        .background(KonturTheme.background)
     }
 }
 

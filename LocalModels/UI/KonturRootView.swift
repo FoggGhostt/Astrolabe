@@ -13,22 +13,20 @@ struct KonturRootView: View {
     @State private var attachmentSource: ChatAttachmentSource?
     @State private var attachmentPreview: URL?
     @State private var cameraAccessDenied = false
-    @State private var presentedSheet: Sheet?
+    @State private var presentedPage: Destination?
     @State private var modelPickerOpen = false
-    @State private var sheetAfterModelPicker: Sheet?
+    @State private var pageAfterModelPicker: Destination?
     @State private var historyIsOpen = false
     @State private var answerPreview: AnswerPreview?
     @State private var transcriptScrollPhase = ScrollPhase.idle
     @State private var transcriptFollowsEnd = true
     @FocusState private var composerFocused: Bool
 
-    private enum Sheet: String, Identifiable {
+    private enum Destination: Hashable {
         case models
         case catalog
         case tools
         case settings
-
-        var id: String { rawValue }
     }
 
     private enum TranscriptAnchor: Hashable {
@@ -60,6 +58,44 @@ struct KonturRootView: View {
     }
 
     var body: some View {
+        NavigationStack {
+            chatScreen
+                .navigationTitle("Чат")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar(.hidden, for: .navigationBar)
+                .navigationDestination(item: $presentedPage) { page in
+                    switch page {
+                    case .models, .catalog:
+                        ModelsView(
+                            library: library,
+                            selectedModelID: selectedModel?.id,
+                            startsInCatalog: page == .catalog,
+                            onSelect: { selectedModelID = $0.id }
+                        )
+                    case .tools:
+                        ChatToolsView(preferences: .shared)
+                    case .settings:
+                        SettingsView()
+                    }
+                }
+        }
+        .foregroundStyle(KonturTheme.text)
+        .background(KonturTheme.background.ignoresSafeArea())
+        .preferredColorScheme(.dark)
+        .tint(KonturTheme.accent)
+        .alert("Операция с моделью не выполнена", isPresented: Binding(
+            get: {
+                (presentedPage == .models || presentedPage == .catalog) && library.errorMessage != nil
+            },
+            set: { if !$0 { library.errorMessage = nil } }
+        )) {
+            Button("Закрыть", role: .cancel) { library.errorMessage = nil }
+        } message: {
+            Text(library.errorMessage ?? "")
+        }
+    }
+
+    private var chatScreen: some View {
         VStack(spacing: 0) {
             toolbar
             Divider().overlay(KonturTheme.line)
@@ -74,7 +110,7 @@ struct KonturRootView: View {
         .allowsHitTesting(!historyIsOpen && answerPreview == nil)
         .accessibilityHidden(historyIsOpen || answerPreview != nil)
         .gesture(ChatHistoryEdgeSwipe(
-            isEnabled: !historyIsOpen && !modelPickerOpen && presentedSheet == nil && chat.errorMessage == nil &&
+            isEnabled: !historyIsOpen && !modelPickerOpen && presentedPage == nil && chat.errorMessage == nil &&
                 attachmentSource == nil && attachmentPreview == nil && attachmentDraft.errorMessage == nil &&
                 !cameraAccessDenied && answerPreview == nil,
             onSwipe: { setHistoryOpen(true) }
@@ -89,10 +125,7 @@ struct KonturRootView: View {
             }
         }
         .coordinateSpace(name: AnswerPreviewSpace.transcript)
-        .foregroundStyle(KonturTheme.text)
         .background(KonturTheme.background.ignoresSafeArea())
-        .preferredColorScheme(.dark)
-        .tint(KonturTheme.accent)
         .modifier(ChatAttachmentPicker(source: $attachmentSource, draft: attachmentDraft))
         .quickLookPreview($attachmentPreview)
         .onChange(of: chat.currentChatID) { _, _ in
@@ -102,21 +135,6 @@ struct KonturRootView: View {
             attachmentSource = nil
             attachmentPreview = nil
             answerPreview = nil
-        }
-        .sheet(item: $presentedSheet) { sheet in
-            switch sheet {
-            case .models, .catalog:
-                ModelsSheet(
-                    library: library,
-                    selectedModelID: selectedModel?.id,
-                    startsInCatalog: sheet == .catalog,
-                    onSelect: { selectedModelID = $0.id }
-                )
-            case .tools:
-                ChatToolsView(preferences: .shared)
-            case .settings:
-                SettingsView()
-            }
         }
         .alert("Запрос не выполнен", isPresented: Binding(
             get: { chat.errorMessage != nil },
@@ -212,15 +230,15 @@ struct KonturRootView: View {
             .presentationBackground(KonturTheme.surface)
             .accessibilityAction(.escape) { modelPickerOpen = false }
             .onDisappear {
-                guard let destination = sheetAfterModelPicker else { return }
-                sheetAfterModelPicker = nil
+                guard let destination = pageAfterModelPicker else { return }
+                pageAfterModelPicker = nil
                 present(destination)
             }
         }
     }
 
-    private func openAfterModelPicker(_ sheet: Sheet) {
-        sheetAfterModelPicker = sheet
+    private func openAfterModelPicker(_ page: Destination) {
+        pageAfterModelPicker = page
         modelPickerOpen = false
     }
 
@@ -413,7 +431,7 @@ struct KonturRootView: View {
         let chatID = chat.currentChatID
         Task {
             let allowed = await ChatAttachmentCamera.canCapture()
-            guard chatID == chat.currentChatID, presentedSheet == nil, !historyIsOpen else { return }
+            guard chatID == chat.currentChatID, presentedPage == nil, !historyIsOpen else { return }
             if allowed {
                 attachmentSource = .camera
             } else {
@@ -463,10 +481,10 @@ struct KonturRootView: View {
         }
     }
 
-    private func present(_ sheet: Sheet) {
+    private func present(_ page: Destination) {
         composerFocused = false
         setHistoryOpen(false)
-        presentedSheet = sheet
+        presentedPage = page
     }
 
     private var historyOverlay: some View {

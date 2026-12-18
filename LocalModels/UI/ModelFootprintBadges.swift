@@ -130,6 +130,7 @@ struct ModelDeviceMemorySummary: View {
         .padding(10)
         .modifier(KonturPanel(cornerRadius: 14))
         .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("deviceMemorySummary")
     }
 
     private var title: String {

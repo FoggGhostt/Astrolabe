@@ -1,7 +1,6 @@
 import SwiftUI
 
 struct SettingsView: View {
-    @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage(ReasoningPreferences.expandWhileGenerating) private var expandWhileGenerating = true
     @AppStorage(ReasoningPreferences.collapseAfterReply) private var collapseAfterReply = true
@@ -10,29 +9,21 @@ struct SettingsView: View {
     @State private var device = DeviceMemoryProfile.current
 
     var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 22) {
-                    reasoningSettings
-                    modelBadgeSettings
-                    deviceSettings
-                    appInformation
-                }
-                .padding(.horizontal, 18)
-                .padding(.vertical, 16)
-                .frame(maxWidth: 720)
-                .frame(maxWidth: .infinity)
+        ScrollView {
+            VStack(alignment: .leading, spacing: 22) {
+                reasoningSettings
+                modelBadgeSettings
+                deviceSettings
+                appInformation
             }
-            .background(KonturTheme.background.ignoresSafeArea())
-            .navigationTitle("Настройки")
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Готово") { dismiss() }
-                }
-            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 16)
+            .frame(maxWidth: 720)
+            .frame(maxWidth: .infinity)
         }
+        .background(KonturTheme.background.ignoresSafeArea())
+        .modifier(KonturNavigationBar(title: "Настройки"))
         .tint(KonturTheme.accent)
-        .presentationDragIndicator(.visible)
         .onAppear { device = .current }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active { device = .current }

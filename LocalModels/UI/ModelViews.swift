@@ -1,7 +1,6 @@
 import SwiftUI
 
-struct ModelsSheet: View {
-    @Environment(\.dismiss) private var dismiss
+struct ModelsView: View {
     @Environment(\.scenePhase) private var scenePhase
     @ObservedObject var library: ModelLibrary
     @AppStorage(ModelBadgePreferences.installedKey) private var installedBadges: ModelBadgeOptions = .all
@@ -26,14 +25,9 @@ struct ModelsSheet: View {
     }
 
     var body: some View {
-        NavigationStack {
+        Group {
             if startsInCatalog {
                 HubCatalogView(library: library, device: $device)
-                    .toolbar {
-                        ToolbarItem(placement: .cancellationAction) {
-                            Button("Готово") { dismiss() }
-                        }
-                    }
             } else {
                 manager
             }
@@ -42,15 +36,6 @@ struct ModelsSheet: View {
             if phase == .active { device = .current }
         }
         .tint(KonturTheme.accent)
-        .presentationDragIndicator(.visible)
-        .alert("Операция с моделью не выполнена", isPresented: Binding(
-            get: { library.errorMessage != nil },
-            set: { if !$0 { library.errorMessage = nil } }
-        )) {
-            Button("Закрыть", role: .cancel) { library.errorMessage = nil }
-        } message: {
-            Text(library.errorMessage ?? "")
-        }
     }
 
     private var manager: some View {
@@ -69,11 +54,8 @@ struct ModelsSheet: View {
         }
         .background(KonturTheme.background.ignoresSafeArea())
         .onAppear { device = .current }
-        .navigationTitle("Модели")
+        .modifier(KonturNavigationBar(title: "Модели"))
         .toolbar {
-            ToolbarItem(placement: .cancellationAction) {
-                Button("Готово") { dismiss() }
-            }
             ToolbarItem(placement: .primaryAction) {
                 NavigationLink {
                     HubCatalogView(library: library, device: $device)

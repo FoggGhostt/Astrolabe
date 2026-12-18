@@ -2,33 +2,24 @@ import SwiftUI
 
 struct ChatToolsView: View {
     @ObservedObject var preferences: ChatToolPreferences
-    @Environment(\.dismiss) private var dismiss
 
     var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    ForEach(ChatTool.allCases, id: \.self) { tool in
-                        toolCard(tool)
-                    }
-                }
-                .padding(.horizontal, 18)
-                .padding(.vertical, 16)
-                .frame(maxWidth: 720)
-                .frame(maxWidth: .infinity)
-            }
-            .scrollDismissesKeyboard(.interactively)
-            .background(KonturTheme.background.ignoresSafeArea())
-            .navigationTitle("Инструменты")
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Готово") { dismiss() }
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                ForEach(ChatTool.allCases, id: \.self) { tool in
+                    toolCard(tool)
                 }
             }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 16)
+            .frame(maxWidth: 720)
+            .frame(maxWidth: .infinity)
         }
+        .scrollDismissesKeyboard(.interactively)
+        .background(KonturTheme.background.ignoresSafeArea())
+        .modifier(KonturNavigationBar(title: "Инструменты"))
         .foregroundStyle(KonturTheme.text)
         .tint(KonturTheme.accent)
-        .presentationDragIndicator(.visible)
     }
 
     private func toolCard(_ tool: ChatTool) -> some View {
