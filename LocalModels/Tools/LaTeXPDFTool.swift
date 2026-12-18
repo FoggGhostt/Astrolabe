@@ -31,6 +31,7 @@ enum LaTeXPDFTool {
         case invalidFilename(String)
         case missingMain(String?)
         case duplicateFile(String)
+        case invalidResourceOverride(String)
         case unsupportedEngine(String)
         case inputTooLarge
         case unavailable
@@ -48,6 +49,7 @@ enum LaTeXPDFTool {
                     "Прикрепите файл .tex или вставьте полный LaTeX-документ. Если файлов несколько, укажите имя главного."
                 }
             case .duplicateFile(let filename): "В проекте два файла с именем \(filename). Прикрепите по одному файлу с каждым именем."
+            case .invalidResourceOverride(let filename): "Нельзя исправить файл \(filename): он должен быть дополнительным текстовым исходником LaTeX из вложений."
             case .unsupportedEngine(let engine): "Этот документ требует \(engine). В Astrolabe доступен pdfLaTeX."
             case .inputTooLarge: "Исходник может занимать до 1 МБ, один дополнительный файл — до 12 МБ, весь проект — до 24 МБ и 64 файлов."
             case .unavailable: "Не удалось запустить локальный LaTeX-движок."
@@ -76,11 +78,17 @@ enum LaTeXPDFTool {
         "bbl", "bbx", "bib", "bst", "cbx", "cfg", "clo", "cls", "csv", "dat", "dbx", "def", "enc",
         "fd", "ldf", "ltx", "map", "pgf", "sty", "tex", "tikz", "tsv", "txt"
     ]
+    nonisolated private static let editableExtensions: Set<String> = [
+        "bbl", "bbx", "bib", "bst", "cbx", "cfg", "clo", "cls", "dbx", "def", "fd", "ldf", "ltx",
+        "pgf", "sty", "tex", "tikz"
+    ]
 
     static func compile(
-        source: String?, mainFile: String?, assets: [ChatAttachment], engine: String?
+        source: String?, mainFile: String?, assets: [ChatAttachment], engine: String?,
+        resourceOverrides: [String: String] = [:]
     ) async throws -> Result {
-        let input = try await Self.readProject(source: source, mainFile: mainFile, assets: assets, engine: engine)
+        let input = try await Self.readProject(source: source, mainFile: mainFile, assets: assets, engine: engine,
+                                               resourceOverrides: resourceOverrides)
         try Task.checkCancellation()
         let run = try LaTeXRun()
         let output = try await run.execute(arguments: [
@@ -98,8 +106,18 @@ enum LaTeXPDFTool {
         return try decodeUnicodeText(read(attachment, limit: maximumSourceBytes), filename: attachment.name)
     }
 
+    nonisolated static func editableResource(from attachment: ChatAttachment) async throws -> String? {
+        try Task.checkCancellation()
+        let name = attachment.name
+        guard attachment.kind == .document, editableExtensions.contains((name as NSString).pathExtension.lowercased()) else {
+            return nil
+        }
+        guard validFilename(name) else { throw Failure.invalidFilename(name) }
+        return try decodeUnicodeText(read(attachment, limit: maximumFileBytes), filename: name)
+    }
+
     nonisolated private static func readProject(
-        source: String?, mainFile: String?, assets: [ChatAttachment], engine: String?
+        source: String?, mainFile: String?, assets: [ChatAttachment], engine: String?, resourceOverrides: [String: String]
     ) async throws -> Input {
         try Task.checkCancellation()
         var names = Set<String>()
@@ -142,21 +160,32 @@ enum LaTeXPDFTool {
         }
         var total = document.utf8.count
         var additionalFiles: [String: String] = [:]
+        var overrides = resourceOverrides
         for attachment in resources where attachment.id != chosen?.id {
             try Task.checkCancellation()
             guard attachment.name.caseInsensitiveCompare(filename) != .orderedSame else { throw Failure.duplicateFile(filename) }
-            var contents = try read(attachment, limit: maximumFileBytes)
-            // pdfLaTeX expects UTF-8 input files, including chapters and bibliographies.
-            // Convert explicitly marked Unicode text without altering binary resources or unmarked code/data files.
-            if textExtensions.contains((attachment.name as NSString).pathExtension.lowercased()),
-               unicodeBOM(contents) != nil {
-                contents = Data(try decodeUnicodeText(contents, filename: attachment.name).utf8)
+            var contents: Data
+            if let replacement = overrides.removeValue(forKey: attachment.name) {
+                guard try await editableResource(from: attachment) != nil else {
+                    throw Failure.invalidResourceOverride(attachment.name)
+                }
+                guard replacement.utf8.count <= maximumFileBytes else { throw Failure.inputTooLarge }
+                contents = Data(try decodeUnicodeText(Data(replacement.utf8), filename: attachment.name).utf8)
+            } else {
+                contents = try read(attachment, limit: maximumFileBytes)
+                // pdfLaTeX expects UTF-8 input files, including chapters and bibliographies.
+                // Convert explicitly marked Unicode text without altering binary resources or unmarked code/data files.
+                if textExtensions.contains((attachment.name as NSString).pathExtension.lowercased()),
+                   unicodeBOM(contents) != nil {
+                    contents = Data(try decodeUnicodeText(contents, filename: attachment.name).utf8)
+                }
             }
             guard contents.count <= maximumFileBytes else { throw Failure.inputTooLarge }
             total += contents.count
             guard total <= maximumProjectBytes else { throw Failure.inputTooLarge }
             additionalFiles[attachment.name] = contents.base64EncodedString()
         }
+        if let filename = overrides.keys.sorted().first { throw Failure.invalidResourceOverride(filename) }
         try validateEngine(engine, document: document)
         return Input(source: document, mainFile: filename, files: additionalFiles)
     }

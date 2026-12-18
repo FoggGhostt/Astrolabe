@@ -99,13 +99,16 @@ final class ChatStore: ObservableObject {
 
         let hasReadableAttachment = attachments.contains { $0.extractedText?.isEmpty == false }
         let modelURL: URL?
-        if !directLaTeX, let model, !prompt.isEmpty || hasReadableAttachment {
+        if let model, directLaTeX || !prompt.isEmpty || hasReadableAttachment {
             let url = ModelLibrary.fileURL(for: model)
-            guard FileManager.default.isReadableFile(atPath: url.path) else {
+            if FileManager.default.isReadableFile(atPath: url.path) {
+                modelURL = url
+            } else if directLaTeX {
+                modelURL = nil
+            } else {
                 errorMessage = "Файл модели недоступен. Загрузите модель заново."
                 return false
             }
-            modelURL = url
         } else {
             modelURL = nil
         }
