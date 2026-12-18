@@ -70,6 +70,10 @@ enum ChatToolIntent {
         LaTeXInput.extract(from: text)?.source
     }
 
+    static func requestedLaTeXEngine(in text: String) -> String? {
+        UserRequest(LaTeXInput.extract(from: text)?.request ?? text).texEngine
+    }
+
     private struct LaTeXInput {
         let source: String
         let request: String

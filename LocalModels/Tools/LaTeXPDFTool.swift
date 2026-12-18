@@ -39,7 +39,7 @@ enum LaTeXPDFTool {
 
         var errorDescription: String? {
             switch self {
-            case .invalidSource(let filename): "Не удалось прочитать \(filename). Сохраните исходник в UTF‑8 или UTF‑16."
+            case .invalidSource(let filename): "Не удалось прочитать \(filename). Сохраните исходник в UTF‑8, UTF‑16 или UTF‑32."
             case .invalidFilename(let filename): "Имя файла \(filename) не подходит для LaTeX-проекта. Переименуйте файл и прикрепите его заново."
             case .missingMain(let filename):
                 if let filename {
@@ -72,6 +72,10 @@ enum LaTeXPDFTool {
         "eps", "fd", "jpeg", "jpg", "ldf", "ltx", "map", "otf", "pdf", "pfb", "pgf", "png", "sty",
         "tex", "tfm", "tikz", "tsv", "ttc", "ttf", "txt"
     ]
+    nonisolated private static let textExtensions: Set<String> = [
+        "bbl", "bbx", "bib", "bst", "cbx", "cfg", "clo", "cls", "csv", "dat", "dbx", "def", "enc",
+        "fd", "ldf", "ltx", "map", "pgf", "sty", "tex", "tikz", "tsv", "txt"
+    ]
 
     static func compile(
         source: String?, mainFile: String?, assets: [ChatAttachment], engine: String?
@@ -87,6 +91,11 @@ enum LaTeXPDFTool {
         ])
         let stem = (input.mainFile as NSString).deletingPathExtension
         return Result(data: output.data, filename: "\(stem).pdf", engine: "pdfLaTeX", log: output.log)
+    }
+
+    nonisolated static func source(from attachment: ChatAttachment) async throws -> String {
+        try Task.checkCancellation()
+        return try decodeUnicodeText(read(attachment, limit: maximumSourceBytes), filename: attachment.name)
     }
 
     nonisolated private static func readProject(
@@ -118,11 +127,7 @@ enum LaTeXPDFTool {
         if let source {
             text = source
         } else if let chosen {
-            let data = try read(chosen, limit: maximumSourceBytes)
-            let utf16BOM = data.starts(with: [0xFF, 0xFE]) || data.starts(with: [0xFE, 0xFF])
-            guard let decoded = String(data: data, encoding: utf16BOM ? .utf16 : .utf8),
-                  !decoded.contains("\0") else { throw Failure.invalidSource(chosen.name) }
-            text = decoded
+            text = try await Self.source(from: chosen)
         } else {
             throw Failure.missingMain(nil)
         }
@@ -140,7 +145,14 @@ enum LaTeXPDFTool {
         for attachment in resources where attachment.id != chosen?.id {
             try Task.checkCancellation()
             guard attachment.name.caseInsensitiveCompare(filename) != .orderedSame else { throw Failure.duplicateFile(filename) }
-            let contents = try read(attachment, limit: maximumFileBytes)
+            var contents = try read(attachment, limit: maximumFileBytes)
+            // pdfLaTeX expects UTF-8 input files, including chapters and bibliographies.
+            // Convert explicitly marked Unicode text without altering binary resources or unmarked code/data files.
+            if textExtensions.contains((attachment.name as NSString).pathExtension.lowercased()),
+               unicodeBOM(contents) != nil {
+                contents = Data(try decodeUnicodeText(contents, filename: attachment.name).utf8)
+            }
+            guard contents.count <= maximumFileBytes else { throw Failure.inputTooLarge }
             total += contents.count
             guard total <= maximumProjectBytes else { throw Failure.inputTooLarge }
             additionalFiles[attachment.name] = contents.base64EncodedString()
@@ -161,6 +173,19 @@ enum LaTeXPDFTool {
         return contents
     }
 
+    nonisolated private static func decodeUnicodeText(_ data: Data, filename: String) throws -> String {
+        guard let decoded = String(data: data, encoding: unicodeBOM(data) ?? .utf8),
+              !decoded.contains("\0") else { throw Failure.invalidSource(filename) }
+        return decoded.hasPrefix("\u{FEFF}") ? String(decoded.dropFirst()) : decoded
+    }
+
+    nonisolated private static func unicodeBOM(_ data: Data) -> String.Encoding? {
+        if data.starts(with: [0x00, 0x00, 0xFE, 0xFF]) || data.starts(with: [0xFF, 0xFE, 0x00, 0x00]) { return .utf32 }
+        if data.starts(with: [0xFF, 0xFE]) || data.starts(with: [0xFE, 0xFF]) { return .utf16 }
+        if data.starts(with: [0xEF, 0xBB, 0xBF]) { return .utf8 }
+        return nil
+    }
+
     nonisolated static func validateEngine(_ requested: String?, document: String = "") throws {
         let preamble = document.components(separatedBy: "\\begin{document}").first ?? document
         let directive = preamble.split(whereSeparator: \.isNewline).prefix(20).compactMap { line -> String? in
@@ -171,13 +196,10 @@ enum LaTeXPDFTool {
             ) != nil else { return nil }
             return parts[1].trimmingCharacters(in: .whitespaces)
         }.first
-        if let engine = requested ?? directive {
-            guard engine.lowercased() == "pdflatex" else { throw Failure.unsupportedEngine(engine) }
-            return
-        }
-        let packagePattern = #"\\(?:usepackage|RequirePackage)\s*(?:\[[^\]]*\])?\s*\{[^}]*\b(?:fontspec|polyglossia|unicode-math|xeCJK)\b"#
-        if preamble.range(of: packagePattern, options: .regularExpression) != nil {
-            throw Failure.unsupportedEngine("XeLaTeX / LuaLaTeX")
+        if let requested {
+            guard requested.lowercased() == "pdflatex" else { throw Failure.unsupportedEngine(requested) }
+        } else if let directive, !["pdflatex", "xelatex", "lualatex"].contains(directive.lowercased()) {
+            throw Failure.unsupportedEngine(directive)
         }
     }
 }

@@ -94,7 +94,7 @@ final class LlamaRuntime: @unchecked Sendable {
     func generate(
         modelURL: URL,
         messages: [LlamaMessage],
-        maxTokens: Int = 384,
+        maxTokens: Int? = 384,
         useGPU: Bool = true
     ) -> AsyncThrowingStream<String, Error> {
         stream(modelURL: modelURL, messages: messages, maxTokens: maxTokens, useGPU: useGPU, enableReasoning: false) {
