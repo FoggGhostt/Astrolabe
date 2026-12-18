@@ -212,10 +212,6 @@ struct HuggingFaceClient: Sendable {
         return files
     }
 
-    func minimumStandaloneGGUFSize(in repository: HubRepository) async throws -> Int64? {
-        try await files(in: repository).lazy.map(\.size).min()
-    }
-
     private func fetchFiles(in repository: HubRepository) async throws -> [HubFile] {
         let path = ["api", "models"] + (try Self.pathParts(repository.id)) + ["tree", repository.revision ?? "main"]
         var nextPage: URL? = try Self.url(path: path, query: [URLQueryItem(name: "recursive", value: "true")])

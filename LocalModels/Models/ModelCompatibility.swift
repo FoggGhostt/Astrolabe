@@ -120,6 +120,18 @@ struct ModelMemoryMetadata: Equatable, Sendable {
         let slidingValueDimension: Int
     }
 
+    struct QwenHybridAttention: Equatable, Sendable {
+        let draftLayerCount: Int
+        let recurrentLayers: [Bool]
+        let keyValueHeads: [Int]
+        let convolutionKernel: Int
+        let innerSize: Int
+        let stateSize: Int
+        let groupCount: Int
+    }
+
+    static let qwenHybridArchitectures: Set<String> = ["qwen35", "qwen35moe"]
+
     var architecture: String? = nil
     var contextLength: Int? = nil
     var blockCount: Int? = nil
@@ -129,6 +141,7 @@ struct ModelMemoryMetadata: Equatable, Sendable {
     var keyHeadDimension: Int? = nil
     var valueHeadDimension: Int? = nil
     var slidingWindowAttention: SlidingWindowAttention? = nil
+    var qwenHybridAttention: QwenHybridAttention? = nil
     var supportsTextGeneration: Bool? = nil
     var toolSupport: HubToolSupport = .unknown
 }
@@ -162,22 +175,20 @@ struct ModelCompatibility: Equatable, Sendable {
         }
         guard let fileBytes, fileBytes > 0 else { return Self(estimatedBytes: nil, status: .unknown) }
 
-        let cacheBytes = metadata.flatMap(estimatedKVBytes)
+        guard let cacheBytes = metadata.flatMap(estimatedKVBytes) else {
+            // File size alone cannot determine whether the full model context will fit.
+            let status: ModelCompatibilityStatus = availability(for: fileBytes, device: device) == .insufficient
+                ? .insufficient : .unknown
+            return Self(estimatedBytes: nil, status: status)
+        }
         // The GGUF size approximates resident weights. Keep room for scratch buffers,
         // backend setup and extra copies made during loading.
         let runtimeBytes = device.isSimulator
             ? max(256 * mebibyte, fileBytes / 10)
             : max(384 * mebibyte, fileBytes / 8)
-        let weightsAndCache = saturatingAdd(fileBytes, cacheBytes ?? fallbackKVBytes(fileBytes: fileBytes))
+        let weightsAndCache = saturatingAdd(fileBytes, cacheBytes)
         let estimate = saturatingAdd(weightsAndCache, runtimeBytes)
-        let status: ModelCompatibilityStatus
-        if cacheBytes != nil {
-            status = availability(for: estimate, device: device)
-        } else {
-            // File size alone cannot determine whether the full model context will fit.
-            status = availability(for: fileBytes, device: device) == .insufficient ? .insufficient : .unknown
-        }
-        return Self(estimatedBytes: estimate, status: status)
+        return Self(estimatedBytes: estimate, status: availability(for: estimate, device: device))
     }
 
     static func formatBytes(_ bytes: Int64, locale: Locale = .current) -> String {
@@ -221,9 +232,6 @@ struct ModelCompatibility: Equatable, Sendable {
             return slidingWindowKVBytes(attention, blocks: blocks, context: context, contextCells: contextCells)
         }
 
-        guard let heads = metadata.keyValueHeadCount ?? metadata.attentionHeadCount,
-              (1...1_024).contains(heads) else { return nil }
-
         let derivedDimension: Int?
         if let embedding = metadata.embeddingLength, embedding > 0,
            let attentionHeads = metadata.attentionHeadCount, attentionHeads > 0,
@@ -236,8 +244,46 @@ struct ModelCompatibility: Equatable, Sendable {
               let value = metadata.valueHeadDimension ?? derivedDimension ?? metadata.keyHeadDimension,
               (1...4_096).contains(key), (1...4_096).contains(value) else { return nil }
 
+        if ModelMemoryMetadata.qwenHybridArchitectures.contains(metadata.architecture?.lowercased() ?? "") {
+            guard let attention = metadata.qwenHybridAttention else { return nil }
+            return qwenHybridKVBytes(attention, blocks: blocks, contextCells: contextCells, key: key, value: value)
+        }
+
+        guard let heads = metadata.keyValueHeadCount ?? metadata.attentionHeadCount,
+              (1...1_024).contains(heads) else { return nil }
         let cacheBytesPerCell = Int64(blocks) * Int64(heads) * Int64(key + value) * 2
         return saturatingMultiply(contextCells, cacheBytesPerCell)
+    }
+
+    private static func qwenHybridKVBytes(
+        _ attention: ModelMemoryMetadata.QwenHybridAttention, blocks: Int, contextCells: Int64, key: Int, value: Int
+    ) -> Int64? {
+        guard (0..<blocks).contains(attention.draftLayerCount),
+              attention.recurrentLayers.count == blocks, attention.keyValueHeads.count == blocks,
+              attention.keyValueHeads.allSatisfy({ (0...1_024).contains($0) }),
+              (1...4_096).contains(attention.convolutionKernel), (1...1_048_576).contains(attention.innerSize),
+              (1...4_096).contains(attention.stateSize), (1...4_096).contains(attention.groupCount) else { return nil }
+
+        // The default llama.cpp context excludes draft prediction layers and uses
+        // the FP16 KV cache only for full-attention layers in Qwen3.5.
+        let trunkLayers = blocks - attention.draftLayerCount
+        let fullAttentionHeads = (0..<trunkLayers).filter { !attention.recurrentLayers[$0] }.map { attention.keyValueHeads[$0] }
+        guard fullAttentionHeads.allSatisfy({ $0 > 0 }) else { return nil }
+        let maxValueWidth = Int64((attention.keyValueHeads.max() ?? 0) * value)
+        let cacheBytesPerCell = fullAttentionHeads.reduce(Int64(0)) {
+            $0 + (Int64($1 * key) + maxValueWidth) * 2
+        }
+        let fullAttentionBytes = saturatingMultiply(contextCells, cacheBytesPerCell)
+
+        // The gated delta net stores one FP32 convolution and SSM state per layer
+        // for the active sequence, regardless of the context length.
+        let recurrentLayers = Int64(trunkLayers - fullAttentionHeads.count)
+        let inner = Int64(attention.innerSize)
+        let state = Int64(attention.stateSize)
+        let groups = Int64(attention.groupCount)
+        let convolution = Int64(attention.convolutionKernel - 1) * (inner + 2 * groups * state)
+        let stateBytes = recurrentLayers * (convolution + inner * state) * 4
+        return saturatingAdd(fullAttentionBytes, stateBytes)
     }
 
     private static func slidingWindowKVBytes(
@@ -274,10 +320,6 @@ struct ModelCompatibility: Equatable, Sendable {
     private static func paddedCacheCells(_ count: Int64) -> Int64 {
         let remainder = count % 256
         return remainder == 0 ? count : saturatingAdd(count, 256 - remainder)
-    }
-
-    private static func fallbackKVBytes(fileBytes: Int64) -> Int64 {
-        min(1_536 * mebibyte, max(160 * mebibyte, fileBytes / 7))
     }
 
     private static func saturatingAdd(_ lhs: Int64, _ rhs: Int64) -> Int64 {

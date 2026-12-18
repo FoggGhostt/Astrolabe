@@ -9,6 +9,7 @@ struct ModelsSheet: View {
     @State private var pendingDeletion: InstalledModel?
     @State private var device = DeviceMemoryProfile.current
     @State private var installedMetadata: [InstalledModel: ModelMemoryMetadata] = [:]
+    @State private var checkedInstalledMetadata: Set<InstalledModel> = []
     private let startsInCatalog: Bool
     private let onSelect: (InstalledModel) -> Void
 
@@ -194,7 +195,8 @@ struct ModelsSheet: View {
                                 metadata: metadata,
                                 device: device,
                                 visibility: installedBadges,
-                                toolSupport: toolSupport
+                                toolSupport: toolSupport,
+                                metadataLoading: needsMetadata && !checkedInstalledMetadata.contains(model)
                             )
                         }
                         Spacer(minLength: 0)
@@ -227,10 +229,11 @@ struct ModelsSheet: View {
         .padding(.trailing, 5)
         .padding(.vertical, 12)
         .task(id: needsMetadata ? model : nil) {
-            guard needsMetadata, installedMetadata[model] == nil,
-                  let metadata = await GGUFMemoryReader.shared.metadata(for: model),
-                  !Task.isCancelled else { return }
+            guard needsMetadata, !checkedInstalledMetadata.contains(model) else { return }
+            let metadata = await GGUFMemoryReader.shared.metadata(for: model)
+            guard !Task.isCancelled else { return }
             installedMetadata[model] = metadata
+            checkedInstalledMetadata.insert(model)
         }
     }
 

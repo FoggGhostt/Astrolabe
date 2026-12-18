@@ -3,7 +3,7 @@ import Foundation
 
 actor GGUFMemoryReader {
     static let shared = GGUFMemoryReader()
-    private static let maximumHeaderBytes = 32 * 1_048_576
+    static let maximumHeaderBytes = 32 * 1_048_576
 
     private struct Entry {
         let installedAt: Date
@@ -45,6 +45,10 @@ actor GGUFMemoryReader {
     }
 
     nonisolated static func metadata(in header: Data) -> ModelMemoryMetadata? {
+        headerMetadata(in: header).metadata
+    }
+
+    nonisolated static func headerMetadata(in header: Data) -> (metadata: ModelMemoryMetadata?, isComplete: Bool) {
         var reader = GGUFHeaderReader(data: header)
         return reader.metadata()
     }
@@ -69,10 +73,14 @@ private struct GGUFHeaderReader {
         "context_length", "block_count", "embedding_length", "attention.head_count",
         "attention.head_count_kv", "attention.key_length", "attention.key_length_swa",
         "attention.value_length", "attention.value_length_swa", "attention.shared_kv_layers",
-        "attention.sliding_window", "attention.sliding_window_pattern"
+        "attention.sliding_window", "attention.sliding_window_pattern",
+        "attention.recurrent_layers", "nextn_predict_layers", "full_attention_interval",
+        "ssm.conv_kernel", "ssm.inner_size", "ssm.state_size", "ssm.group_count"
     ]
-    private static let gemmaLayerFields: Set<String> = [
-        "gemma4.attention.head_count_kv", "gemma4.attention.sliding_window_pattern"
+    private static let layerFields: Set<String> = [
+        "gemma4.attention.head_count_kv", "gemma4.attention.sliding_window_pattern",
+        "qwen35.attention.head_count", "qwen35.attention.head_count_kv", "qwen35.attention.recurrent_layers",
+        "qwen35moe.attention.head_count", "qwen35moe.attention.head_count_kv", "qwen35moe.attention.recurrent_layers"
     ]
     private static let chatTemplateKey = "tokenizer.chat_template"
 
@@ -84,27 +92,29 @@ private struct GGUFHeaderReader {
         self.data = data
     }
 
-    mutating func metadata() -> ModelMemoryMetadata? {
+    mutating func metadata() -> (metadata: ModelMemoryMetadata?, isComplete: Bool) {
         guard data.starts(with: [0x47, 0x47, 0x55, 0x46]), advance(4),
-              let version = read(UInt32.self) else { return nil }
-        guard version == 2 || version == 3 || version == 0x03000000 else { return nil }
+              let version = read(UInt32.self) else { return (nil, false) }
+        guard version == 2 || version == 3 || version == 0x03000000 else { return (nil, false) }
         bigEndian = version == 0x03000000
-        guard read(UInt64.self) != nil, let count = read(UInt64.self) else { return nil }
+        guard read(UInt64.self) != nil, let count = read(UInt64.self) else { return (nil, false) }
 
         var architecture: String?
         var modelType: String?
         var templateDeclaresTools = false
         var remainingTemplateBytes = 256 * 1_024
         var values: [String: Int] = [:]
-        var gemmaLayerValues: [String: [Int]] = [:]
+        var layerValues: [String: [Int]] = [:]
+        var invalidNumericFields: Set<String> = []
+        var parsed: UInt64 = 0
         for _ in 0..<min(count, 4096) {
             guard let key = string(limit: 512), let type = valueType() else { break }
-            if type == .string, key == "general.architecture" || key == "general.type" {
+            if type == .string, (key == "general.architecture" || key == "general.type") {
                 guard let value = string(limit: 256) else { break }
                 if key == "general.architecture" { architecture = value }
                 else { modelType = value }
             } else if type == .string, !templateDeclaresTools, remainingTemplateBytes > 0,
-                      key == Self.chatTemplateKey || key.hasPrefix(Self.chatTemplateKey + ".") {
+                      (key == Self.chatTemplateKey || key.hasPrefix(Self.chatTemplateKey + ".")) {
                 let start = offset
                 if let template = string(limit: min(HubToolMetadata.maximumTemplateBytes, remainingTemplateBytes)) {
                     remainingTemplateBytes -= template.utf8.count
@@ -116,19 +126,22 @@ private struct GGUFHeaderReader {
             } else if let dot = key.firstIndex(of: "."),
                       Self.numericFields.contains(String(key[key.index(after: dot)...])) {
                 let start = offset
-                if let numbers = numericValue(type, keepArray: Self.gemmaLayerFields.contains(key)) {
+                if let numbers = numericValue(type, keepArray: Self.layerFields.contains(key)) {
                     values[key] = numbers.maximum
-                    gemmaLayerValues[key] = numbers.elements
+                    layerValues[key] = numbers.elements
                 } else {
+                    invalidNumericFields.insert(key)
                     offset = start
                     if !skip(type) { break }
                 }
             } else if !skip(type) {
                 break
             }
+            parsed += 1
         }
 
-        guard architecture != nil || modelType != nil || templateDeclaresTools else { return nil }
+        let isComplete = parsed == count
+        guard architecture != nil || modelType != nil || templateDeclaresTools else { return (nil, isComplete) }
         func value(_ key: String) -> Int? {
             guard let architecture else { return nil }
             return values["\(architecture).\(key)"]
@@ -136,7 +149,7 @@ private struct GGUFHeaderReader {
         func maximum(_ regular: String, _ sliding: String) -> Int? {
             [value(regular), value(sliding)].compactMap { $0 }.max()
         }
-        return ModelMemoryMetadata(
+        let metadata = ModelMemoryMetadata(
             architecture: architecture,
             contextLength: value("context_length"),
             blockCount: value("block_count"),
@@ -145,9 +158,54 @@ private struct GGUFHeaderReader {
             embeddingLength: value("embedding_length"),
             keyHeadDimension: maximum("attention.key_length", "attention.key_length_swa"),
             valueHeadDimension: maximum("attention.value_length", "attention.value_length_swa"),
-            slidingWindowAttention: architecture == "gemma4" ? Self.gemmaAttention(values: values, perLayer: gemmaLayerValues) : nil,
+            slidingWindowAttention: architecture == "gemma4" ? Self.gemmaAttention(values: values, perLayer: layerValues) : nil,
+            qwenHybridAttention: architecture.flatMap {
+                Self.qwenAttention(architecture: $0, values: values, perLayer: layerValues,
+                                   invalidFields: invalidNumericFields, isComplete: isComplete)
+            },
             supportsTextGeneration: modelType == "adapter" ? false : nil,
             toolSupport: modelType == "adapter" ? .unsupported : (templateDeclaresTools ? .declared : .unknown)
+        )
+        return (metadata, isComplete)
+    }
+
+    private static func qwenAttention(
+        architecture: String, values: [String: Int], perLayer: [String: [Int]],
+        invalidFields: Set<String>, isComplete: Bool
+    ) -> ModelMemoryMetadata.QwenHybridAttention? {
+        guard ModelMemoryMetadata.qwenHybridArchitectures.contains(architecture) else { return nil }
+        let prefix = architecture + "."
+        guard !invalidFields.contains(where: { $0.hasPrefix(prefix) }) else { return nil }
+        func value(_ key: String) -> Int? { values[prefix + key] }
+        guard let blocks = value("block_count"), (1...512).contains(blocks),
+              let draftLayers = value("nextn_predict_layers") ?? (isComplete ? 0 : nil),
+              (0..<blocks).contains(draftLayers),
+              let kernel = value("ssm.conv_kernel"), let inner = value("ssm.inner_size"),
+              let state = value("ssm.state_size"), let groups = value("ssm.group_count") else { return nil }
+        guard isComplete || (value("attention.key_length") != nil && value("attention.value_length") != nil) else { return nil }
+
+        let recurrentLayers: [Bool]
+        if let recurrent = value("attention.recurrent_layers") {
+            let pattern = perLayer[prefix + "attention.recurrent_layers"] ?? Array(repeating: recurrent, count: blocks)
+            guard pattern.count == blocks, pattern.allSatisfy({ $0 == 0 || $0 == 1 }) else { return nil }
+            recurrentLayers = pattern.map { $0 == 1 }
+        } else {
+            // llama.cpp defaults to full attention on every fourth trunk layer.
+            // A partial header could still contain an explicit recurrent layer map later on.
+            guard isComplete else { return nil }
+            let interval = value("full_attention_interval") ?? 4
+            guard interval > 0 else { return nil }
+            recurrentLayers = (0..<blocks).map { $0 < blocks - draftLayers && ($0 + 1) % interval != 0 }
+        }
+
+        let headsField = value("attention.head_count_kv") != nil ? "attention.head_count_kv" : "attention.head_count"
+        guard isComplete || headsField == "attention.head_count_kv",
+              let heads = value(headsField) else { return nil }
+        let keyValueHeads = perLayer[prefix + headsField] ?? Array(repeating: heads, count: blocks)
+        guard keyValueHeads.count == blocks else { return nil }
+        return ModelMemoryMetadata.QwenHybridAttention(
+            draftLayerCount: draftLayers, recurrentLayers: recurrentLayers, keyValueHeads: keyValueHeads,
+            convolutionKernel: kernel, innerSize: inner, stateSize: state, groupCount: groups
         )
     }
 

@@ -7,6 +7,7 @@ struct ModelFootprintBadges: View {
     var isRepository = false
     var visibility: ModelBadgeOptions = .all
     var toolSupport: HubToolSupport? = nil
+    var metadataLoading = false
 
     @ViewBuilder
     var body: some View {
@@ -60,6 +61,7 @@ struct ModelFootprintBadges: View {
     private func memoryLabel(_ assessment: ModelCompatibility) -> String {
         if assessment.status == .unsupported { return "Модель не поддерживается" }
         guard let bytes = assessment.estimatedBytes else {
+            if metadataLoading { return "ОЗУ уточняется…" }
             return isRepository ? "ОЗУ по файлам" : "ОЗУ неизвестно"
         }
         let size = ModelCompatibility.formatBytes(bytes)

@@ -98,19 +98,31 @@ private struct HubRepositoryCatalogRow: View {
     let client: HuggingFaceClient
     let visibleBadges: ModelBadgeOptions
     @State private var minimum = MinimumSize.pending
+    @State private var metadataResult: HubFileMetadataResult?
 
     private enum MinimumSize {
         case pending
         case noFiles
-        case file(Int64)
+        case file(HubFile)
+        case unavailable
 
-        var bytes: Int64? {
-            if case .file(let bytes) = self { return bytes }
+        var file: HubFile? {
+            if case let .file(file) = self { return file }
             return nil
+        }
+
+        var isPending: Bool {
+            if case .pending = self { return true }
+            return false
         }
     }
 
     var body: some View {
+        let source = minimum.file.map { HubFileMetadataSource(repository: repository, file: $0, installed: nil) }
+        let request = visibleBadges.contains(.ram) ? source : nil
+        let metadata = repository.supportsTextGeneration == false
+            ? ModelMemoryMetadata(supportsTextGeneration: false)
+            : (metadataResult?.source == source ? metadataResult?.metadata : nil)
         VStack(alignment: .leading, spacing: 6) {
             ModelRepositoryLink(name: repository.name, repositoryID: repository.id)
                 .font(.subheadline.weight(.semibold))
@@ -138,11 +150,12 @@ private struct HubRepositoryCatalogRow: View {
                             KonturBadge(text: "Нет GGUF в одном файле", icon: "doc")
                         } else {
                             ModelFootprintBadges(
-                                fileBytes: minimum.bytes,
-                                metadata: repository.memoryMetadata,
+                                fileBytes: minimum.file?.size,
+                                metadata: metadata,
                                 device: device,
                                 isRepository: true,
-                                visibility: visibleBadges
+                                visibility: visibleBadges,
+                                metadataLoading: minimum.isPending || (request != nil && metadataResult?.source != request)
                             )
                         }
                     }
@@ -157,15 +170,25 @@ private struct HubRepositoryCatalogRow: View {
             .accessibilityHint("Показать файлы модели \(repository.name)")
         }
         .padding(14)
-        .task(id: repository.id) {
-            guard repository.supportsTextGeneration != false, case .pending = minimum else { return }
+        .task(id: repository.revision) {
+            minimum = .pending
+            guard repository.supportsTextGeneration != false else { return }
             do {
-                let bytes = try await client.minimumStandaloneGGUFSize(in: repository)
+                let file = try await client.files(in: repository).min { $0.size < $1.size }
                 try Task.checkCancellation()
-                minimum = bytes.map(MinimumSize.file) ?? .noFiles
+                minimum = file.map(MinimumSize.file) ?? .noFiles
             } catch {
                 // Open the repository to retry the request and see any network error.
+                if !Task.isCancelled { minimum = .unavailable }
             }
+        }
+        .task(id: request) {
+            guard let request, !Task.isCancelled,
+                  metadataResult?.source != request || metadataResult?.metadata == nil else { return }
+            metadataResult = nil
+            let metadata = await request.load()
+            guard !Task.isCancelled else { return }
+            metadataResult = HubFileMetadataResult(source: request, metadata: metadata)
         }
     }
 
@@ -275,7 +298,7 @@ private struct HubRepositoryView: View {
                     .accessibilityAddTraits(.isHeader)
                 LazyVStack(spacing: 0) {
                     ForEach(files) { file in
-                        fileRow(file)
+                        HubFileRow(repository: repository, file: file, library: library, device: device, visibleBadges: visibleBadges)
                         if file.id != files.last?.id {
                             rowDivider
                         }
@@ -284,26 +307,6 @@ private struct HubRepositoryView: View {
                 .modifier(KonturPanel())
             }
         }
-    }
-
-    private func fileRow(_ file: HubFile) -> some View {
-        HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 6) {
-                Text(file.name)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(KonturTheme.text)
-                    .fixedSize(horizontal: false, vertical: true)
-                ModelFootprintBadges(
-                    fileBytes: file.size, metadata: repository.memoryMetadata, device: device, visibility: visibleBadges
-                )
-                if let download = library.downloads[file.installationID(in: repository)] {
-                    DownloadMeter(download: download)
-                }
-            }
-            Spacer(minLength: 0)
-            ModelDownloadButton(library: library, repository: repository, file: file)
-        }
-        .padding(14)
     }
 
     private func filteredFiles(_ files: [HubFile]) -> [HubFile] {
@@ -330,6 +333,74 @@ private struct HubRepositoryView: View {
             }
         }
     }
+}
+
+private struct HubFileRow: View {
+    let repository: HubRepository
+    let file: HubFile
+    @ObservedObject var library: ModelLibrary
+    let device: DeviceMemoryProfile
+    let visibleBadges: ModelBadgeOptions
+    @State private var metadataResult: HubFileMetadataResult?
+
+    var body: some View {
+        let id = file.installationID(in: repository)
+        let installed = library.installed.first { $0.id == id }
+        let source = HubFileMetadataSource(repository: repository, file: file, installed: installed)
+        let needsMetadata = !visibleBadges.intersection([.ram, .tools]).isEmpty
+        let request = needsMetadata ? source : nil
+        let metadata = metadataResult?.source == source ? metadataResult?.metadata : nil
+        let declaredTools = installed.map { $0.toolSupport ?? .unknown } ?? repository.explicitToolSupport ?? .unknown
+        let headerTools = metadata?.toolSupport ?? .unknown
+        let toolSupport = headerTools == .unknown ? declaredTools : headerTools
+
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(file.name)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(KonturTheme.text)
+                    .fixedSize(horizontal: false, vertical: true)
+                ModelFootprintBadges(
+                    fileBytes: installed?.size ?? file.size,
+                    metadata: metadata,
+                    device: device,
+                    visibility: visibleBadges,
+                    toolSupport: toolSupport,
+                    metadataLoading: needsMetadata && metadataResult?.source != source
+                )
+                if let download = library.downloads[id] {
+                    DownloadMeter(download: download)
+                }
+            }
+            Spacer(minLength: 0)
+            ModelDownloadButton(library: library, repository: repository, file: file)
+        }
+        .padding(14)
+        .task(id: request) {
+            guard let request, !Task.isCancelled,
+                  metadataResult?.source != request || metadataResult?.metadata == nil else { return }
+            metadataResult = nil
+            let metadata = await request.load()
+            guard !Task.isCancelled else { return }
+            metadataResult = HubFileMetadataResult(source: request, metadata: metadata)
+        }
+    }
+}
+
+private struct HubFileMetadataSource: Hashable {
+    let repository: HubRepository
+    let file: HubFile
+    let installed: InstalledModel?
+
+    func load() async -> ModelMemoryMetadata? {
+        if let installed { return await GGUFMemoryReader.shared.metadata(for: installed) }
+        return await HubGGUFMetadataReader.shared.metadata(for: file, in: repository)
+    }
+}
+
+private struct HubFileMetadataResult {
+    let source: HubFileMetadataSource
+    let metadata: ModelMemoryMetadata?
 }
 
 private struct HubSearchBar: View {
@@ -384,18 +455,6 @@ private enum LoadPhase<Item> {
 private struct SearchRequest: Hashable {
     let term: String
     let retry: Int
-}
-
-private extension HubRepository {
-    var memoryMetadata: ModelMemoryMetadata? {
-        let textGeneration = supportsTextGeneration
-        guard gguf != nil || textGeneration != nil else { return nil }
-        return ModelMemoryMetadata(
-            architecture: gguf?.architecture,
-            contextLength: gguf?.contextLength,
-            supportsTextGeneration: textGeneration
-        )
-    }
 }
 
 private var rowDivider: some View {
