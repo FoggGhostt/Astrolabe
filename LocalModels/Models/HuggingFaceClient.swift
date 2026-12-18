@@ -242,6 +242,10 @@ struct HuggingFaceClient: Sendable {
         return try url(path: path, query: [URLQueryItem(name: "download", value: "true")])
     }
 
+    static func repositoryURL(for repositoryID: String) -> URL? {
+        try? url(path: pathParts(repositoryID), query: nil)
+    }
+
     private func request(_ url: URL) async throws -> (Data, HTTPURLResponse) {
         var request = URLRequest(url: url, timeoutInterval: 25)
         request.setValue("application/json", forHTTPHeaderField: "Accept")
@@ -279,7 +283,7 @@ struct HuggingFaceClient: Sendable {
             && !value.contains("/") && !value.contains("\\")
     }
 
-    private static func url(path: [String], query: [URLQueryItem]) throws -> URL {
+    private static func url(path: [String], query: [URLQueryItem]?) throws -> URL {
         guard path.allSatisfy(isPathComponent), let root = URL(string: "https://\(host)") else {
             throw ModelLibraryError.invalidResponse
         }

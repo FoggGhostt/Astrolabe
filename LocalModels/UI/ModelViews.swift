@@ -175,37 +175,40 @@ struct ModelsSheet: View {
         let toolSupport = metadata?.toolSupport ?? model.toolSupport ?? .unknown
         let needsMetadata = !installedBadges.intersection([.ram, .tools]).isEmpty
         return HStack(spacing: 3) {
-            Button {
-                selectedModelID = model.id
-                onSelect(model)
-            } label: {
-                HStack(spacing: 12) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(model.name)
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(KonturTheme.text)
-                        Text(model.repositoryID)
-                            .font(.caption)
-                            .foregroundStyle(KonturTheme.muted)
-                            .lineLimit(1)
-                        ModelFootprintBadges(
-                            fileBytes: model.size,
-                            metadata: metadata,
-                            device: device,
-                            visibility: installedBadges,
-                            toolSupport: toolSupport
-                        )
+            VStack(alignment: .leading, spacing: 6) {
+                ModelRepositoryLink(name: model.name, repositoryID: model.repositoryID)
+                    .font(.subheadline.weight(.semibold))
+
+                Button {
+                    selectedModelID = model.id
+                    onSelect(model)
+                } label: {
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(model.repositoryID)
+                                .font(.caption)
+                                .foregroundStyle(KonturTheme.muted)
+                                .lineLimit(1)
+                            ModelFootprintBadges(
+                                fileBytes: model.size,
+                                metadata: metadata,
+                                device: device,
+                                visibility: installedBadges,
+                                toolSupport: toolSupport
+                            )
+                        }
+                        Spacer(minLength: 0)
+                        Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                            .font(.title3)
+                            .foregroundStyle(isSelected ? KonturTheme.green : KonturTheme.muted)
                     }
-                    Spacer(minLength: 0)
-                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                        .font(.title3)
-                        .foregroundStyle(isSelected ? KonturTheme.green : KonturTheme.muted)
+                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                    .contentShape(Rectangle())
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .contentShape(Rectangle())
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
+                .accessibilityHint("Выбрать модель \(model.name) для чата")
             }
-            .buttonStyle(.plain)
-            .accessibilityAddTraits(isSelected ? .isSelected : [])
 
             Menu {
                 Button("Удалить модель", systemImage: "trash", role: .destructive) {

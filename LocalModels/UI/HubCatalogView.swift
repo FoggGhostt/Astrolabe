@@ -36,16 +36,10 @@ struct HubCatalogView: View {
                         .padding(.top, 5)
                     LazyVStack(spacing: 0) {
                         ForEach(repositories) { repository in
-                            NavigationLink {
-                                HubRepositoryView(
-                                    repository: repository, library: library, device: $device, visibleBadges: visibleBadges
-                                )
-                            } label: {
-                                HubRepositoryCatalogRow(
-                                    repository: repository, device: device, client: client, visibleBadges: visibleBadges
-                                )
-                            }
-                            .buttonStyle(.plain)
+                            HubRepositoryCatalogRow(
+                                repository: repository, library: library, device: $device,
+                                client: client, visibleBadges: visibleBadges
+                            )
                             if repository.id != repositories.last?.id {
                                 rowDivider
                             }
@@ -99,7 +93,8 @@ struct HubCatalogView: View {
 
 private struct HubRepositoryCatalogRow: View {
     let repository: HubRepository
-    let device: DeviceMemoryProfile
+    @ObservedObject var library: ModelLibrary
+    @Binding var device: DeviceMemoryProfile
     let client: HuggingFaceClient
     let visibleBadges: ModelBadgeOptions
     @State private var minimum = MinimumSize.pending
@@ -116,45 +111,52 @@ private struct HubRepositoryCatalogRow: View {
     }
 
     var body: some View {
-        HStack(spacing: 10) {
-            VStack(alignment: .leading, spacing: 6) {
-                Text(repository.name)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(KonturTheme.text)
-                    .lineLimit(2)
-                Text(repository.author)
-                    .font(.caption)
-                    .foregroundStyle(KonturTheme.muted)
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 6) {
-                        repositoryCounters
-                        toolBadge
-                    }
-                    .fixedSize(horizontal: true, vertical: false)
+        VStack(alignment: .leading, spacing: 6) {
+            ModelRepositoryLink(name: repository.name, repositoryID: repository.id)
+                .font(.subheadline.weight(.semibold))
+                .lineLimit(2)
+            NavigationLink {
+                HubRepositoryView(repository: repository, library: library, device: $device, visibleBadges: visibleBadges)
+            } label: {
+                HStack(spacing: 10) {
                     VStack(alignment: .leading, spacing: 6) {
-                        repositoryCounters
-                        toolBadge
+                        Text(repository.author)
+                            .font(.caption)
+                            .foregroundStyle(KonturTheme.muted)
+                        ViewThatFits(in: .horizontal) {
+                            HStack(spacing: 6) {
+                                repositoryCounters
+                                toolBadge
+                            }
+                            .fixedSize(horizontal: true, vertical: false)
+                            VStack(alignment: .leading, spacing: 6) {
+                                repositoryCounters
+                                toolBadge
+                            }
+                        }
+                        if case .noFiles = minimum {
+                            KonturBadge(text: "Нет GGUF в одном файле", icon: "doc")
+                        } else {
+                            ModelFootprintBadges(
+                                fileBytes: minimum.bytes,
+                                metadata: repository.memoryMetadata,
+                                device: device,
+                                isRepository: true,
+                                visibility: visibleBadges
+                            )
+                        }
                     }
+                    Spacer(minLength: 0)
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(KonturTheme.accent)
                 }
-                if case .noFiles = minimum {
-                    KonturBadge(text: "Нет GGUF в одном файле", icon: "doc")
-                } else {
-                    ModelFootprintBadges(
-                        fileBytes: minimum.bytes,
-                        metadata: repository.memoryMetadata,
-                        device: device,
-                        isRepository: true,
-                        visibility: visibleBadges
-                    )
-                }
+                .contentShape(Rectangle())
             }
-            Spacer(minLength: 0)
-            Image(systemName: "chevron.right")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(KonturTheme.accent)
+            .buttonStyle(.plain)
+            .accessibilityHint("Показать файлы модели \(repository.name)")
         }
         .padding(14)
-        .contentShape(Rectangle())
         .task(id: repository.id) {
             guard repository.supportsTextGeneration != false, case .pending = minimum else { return }
             do {
@@ -197,9 +199,8 @@ private struct HubRepositoryView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 VStack(alignment: .leading, spacing: 5) {
-                    Text(repository.name)
+                    ModelRepositoryLink(name: repository.name, repositoryID: repository.id)
                         .font(.title2.weight(.bold))
-                        .foregroundStyle(KonturTheme.text)
                     Text(repository.author)
                         .font(.subheadline)
                         .foregroundStyle(KonturTheme.muted)
