@@ -19,8 +19,13 @@ enum LaTeXPDFTool {
 
         var errorDescription: String? { detail }
 
+        var diagnosticLog: String {
+            guard log.contains(where: { !$0.isWhitespace }) else { return detail }
+            return log.hasPrefix(detail) ? log : "\(detail)\n\n\(log)"
+        }
+
         init(detail: String, log: String, canReviseSource: Bool = true) {
-            self.detail = detail
+            self.detail = detail.contains(where: { !$0.isWhitespace }) ? detail : "Ошибка LaTeX."
             self.log = log
             self.canReviseSource = canReviseSource
         }

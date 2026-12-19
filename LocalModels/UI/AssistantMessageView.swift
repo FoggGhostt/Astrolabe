@@ -8,6 +8,7 @@ struct AssistantMessageView: View, Equatable {
     let openAnswerPreview: (AnswerPreview) -> Void
     let previewAttachment: (ChatAttachment) -> Void
     @State private var copyCount = 0
+    @State private var latexDetailsExpanded = false
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.message == rhs.message && lhs.isGenerating == rhs.isGenerating
@@ -30,6 +31,8 @@ struct AssistantMessageView: View, Equatable {
                 }
                 if let url = activity.searchURL {
                     googleSearchLink(url)
+                } else if activity.tool == .latexPDF {
+                    latexDetails(activity)
                 } else if let output = activity.output {
                     DisclosureGroup {
                         if let sources = activity.sources, !sources.isEmpty {
@@ -53,7 +56,7 @@ struct AssistantMessageView: View, Equatable {
                 } else {
                     toolStatus(activity)
                 }
-                if let error = activity.error {
+                if let error = activity.error, activity.tool != .latexPDF || !latexDetailsExpanded {
                     Text(error)
                         .font(.caption)
                         .foregroundStyle(KonturTheme.muted)
@@ -117,6 +120,51 @@ struct AssistantMessageView: View, Equatable {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func latexDetails(_ activity: ChatToolActivity) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Button {
+                latexDetailsExpanded.toggle()
+            } label: {
+                HStack(spacing: 8) {
+                    toolStatus(activity)
+                    Spacer(minLength: 0)
+                    Image(systemName: latexDetailsExpanded ? "chevron.down" : "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(KonturTheme.muted)
+                        .accessibilityHidden(true)
+                }
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityValue(latexDetailsExpanded ? "Развёрнуто" : "Свёрнуто")
+            .accessibilityIdentifier("chatToolResult")
+
+            if latexDetailsExpanded {
+                LaTeXLogText(text: latexDetailsText(activity))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+    }
+
+    private func latexDetailsText(_ activity: ChatToolActivity) -> String {
+        let output = activity.output.flatMap { $0.contains(where: { !$0.isWhitespace }) ? $0 : nil }
+        let error = activity.error.flatMap { $0.contains(where: { !$0.isWhitespace }) ? $0 : nil }
+        if let output {
+            if let error, !output.hasPrefix(error) {
+                return "\(error)\n\n\(output)"
+            }
+            return output
+        }
+        if let error { return error }
+        switch activity.status {
+        case .running: return "Журнал компиляции пока недоступен."
+        case .completed: return "Компиляция завершена. Журнал не сохранён."
+        case .failed: return "Подробная диагностика компилятора недоступна."
+        case .cancelled: return "Сборка остановлена до получения журнала."
+        }
     }
 
     private func pdfCard(_ attachment: ChatAttachment) -> some View {
@@ -193,6 +241,51 @@ struct AssistantMessageView: View, Equatable {
         .font(.caption)
         .foregroundStyle(KonturTheme.muted)
         .accessibilityIdentifier("chatToolActivity")
+    }
+}
+
+private struct LaTeXLogText: UIViewRepresentable {
+    let text: String
+    @ScaledMetric(relativeTo: .caption) private var viewportHeight = 240.0
+
+    func makeUIView(context: Context) -> UITextView {
+        let view = UITextView(usingTextLayoutManager: true)
+        view.isEditable = false
+        view.isSelectable = true
+        view.isScrollEnabled = true
+        view.backgroundColor = .clear
+        view.textColor = UIColor(KonturTheme.text)
+        view.tintColor = UIColor(KonturTheme.accent)
+        view.textContainerInset = .zero
+        view.textContainer.lineFragmentPadding = 0
+        view.adjustsFontForContentSizeCategory = true
+        view.accessibilityIdentifier = "chatToolOutput"
+        return view
+    }
+
+    func updateUIView(_ view: UITextView, context: Context) {
+        let font = UIFontMetrics(forTextStyle: .caption1).scaledFont(
+            for: .monospacedSystemFont(ofSize: 12, weight: .regular), compatibleWith: view.traitCollection
+        )
+        if view.font != font {
+            view.font = font
+            view.invalidateIntrinsicContentSize()
+        }
+        guard view.text != text else { return }
+        view.text = text
+        view.setContentOffset(.zero, animated: false)
+        view.invalidateIntrinsicContentSize()
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: UITextView, context: Context) -> CGSize? {
+        guard let width = proposal.width, width.isFinite, width > 0 else { return nil }
+        let maximumHeight = min(viewportHeight, 320)
+        if text.utf8.count > 4_096 {
+            // TextKit can lay out the long journal in its own scroll viewport.
+            return CGSize(width: width, height: maximumHeight)
+        }
+        let fitted = uiView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude))
+        return CGSize(width: width, height: min(max(36, ceil(fitted.height)), maximumHeight))
     }
 }
 

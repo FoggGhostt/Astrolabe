@@ -102,11 +102,18 @@ enum ChatToolRunner {
         }
 
         update(ChatToolActivity(tool: tool, status: .running))
+        var latestLaTeXOutput: String?
         do {
             let output = try await run(
                 call, modelURL: modelURL, request: taskRequest, messages: messages,
-                attachments: attachments, pdfAttachments: pdfAttachments, update: update
-            )
+                attachments: attachments, pdfAttachments: pdfAttachments
+            ) { activity in
+                if activity.tool == .latexPDF, let text = activity.output,
+                   text.contains(where: { !$0.isWhitespace }) {
+                    latestLaTeXOutput = text
+                }
+                update(activity)
+            }
             try Task.checkCancellation()
             switch output {
             case .text(let text):
@@ -135,17 +142,19 @@ enum ChatToolRunner {
                     throw CancellationError()
                 }
                 let summary = "Движок \(result.engine)."
-                let log = result.log.isEmpty ? summary : "\(summary)\n\n\(result.log)"
+                let log = result.log.contains(where: { !$0.isWhitespace })
+                    ? "\(summary)\n\n\(result.log)" : summary
                 update(ChatToolActivity(tool: tool, status: .completed, output: log, artifact: artifact))
                 return nil
             }
         } catch {
             try Task.checkCancellation()
-            if let error = error as? LaTeXPDFTool.CompilationError, !error.log.isEmpty {
-                update(ChatToolActivity(tool: tool, status: .failed, error: error.detail, output: error.log))
+            if let error = error as? LaTeXPDFTool.CompilationError {
+                update(ChatToolActivity(tool: tool, status: .failed, error: error.detail, output: error.diagnosticLog))
                 return nil
             }
-            update(ChatToolActivity(tool: tool, status: .failed, error: excerpt(error.localizedDescription, limit: 500)))
+            update(ChatToolActivity(tool: tool, status: .failed,
+                                    error: excerpt(error.localizedDescription, limit: 500), output: latestLaTeXOutput))
             guard tool == .runPython, let turn = messages.last,
                   turn.attachments.contains(where: { $0.text?.isEmpty == false }) else { return nil }
             let content = """
@@ -339,7 +348,10 @@ enum ChatToolRunner {
         var compact = false
         while initialSource == nil || initialSource?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == true {
             try Task.checkCancellation()
+            let detail = attempt == 0 ? "Модель готовит исходный документ LaTeX."
+                : "Предыдущий ответ не содержал полного документа LaTeX. Модель готовит исходник заново."
             update(ChatToolActivity(tool: .latexPDF, status: .running,
+                                    output: detail,
                                     progress: attempt == 0 ? "Готовлю LaTeX…" : "Готовлю LaTeX · попытка \(attempt)"))
             attempt += 1
             let response = try await draftLaTeX(modelURL: modelURL, messages: messages, request: request,
@@ -370,7 +382,10 @@ enum ChatToolRunner {
                 let targetSource = reportedSource ?? draft.source
                 let diagnostic = compilerError.map(laTeXDiagnostic(for:)) ??
                     "The draft is incomplete. Finish the remaining content and close all environments, including \\end{document}."
-                update(ChatToolActivity(tool: .latexPDF, status: .running, output: compilerError?.log,
+                let repairLog = compilerError?.diagnosticLog ??
+                    "Черновик LaTeX не завершён. Модель дописывает исходник и закрывает окружения документа."
+                let output = feedback.isEmpty ? repairLog : "Причина повторной попытки\n\(feedback)\n\n\(repairLog)"
+                update(ChatToolActivity(tool: .latexPDF, status: .running, output: output,
                                         progress: "Исправляю \(target) · попытка \(attempt)"))
                 let response: (text: String, contextLimit: Bool)
                 do {
@@ -442,7 +457,8 @@ enum ChatToolRunner {
             }
 
             try Task.checkCancellation()
-            update(ChatToolActivity(tool: .latexPDF, status: .running, output: compilerError?.log,
+            let output = compilerError?.diagnosticLog ?? "Исходник LaTeX подготовлен. Ожидаю результат компиляции."
+            update(ChatToolActivity(tool: .latexPDF, status: .running, output: output,
                                     progress: attempt == 0 ? nil : "Собираю PDF · попытка \(attempt)"))
             do {
                 return try await LaTeXPDFTool.compile(source: draft.source, mainFile: mainFile, assets: assets,
