@@ -9,7 +9,11 @@ struct KonturRootView: View {
     @Environment(\.openURL) private var openURL
     @AppStorage("selectedModelID") private var selectedModelID = ""
     @StateObject private var attachmentDraft = ChatAttachmentDraft()
+    @ObservedObject private var skillLibrary = SkillLibrary.shared
+    @StateObject private var composerEditor = SkillComposerEditor()
     @State private var draft = ""
+    @State private var composerSelection: NSRange? = NSRange(location: 0, length: 0)
+    @State private var dismissedMention: SkillMentions.ActiveToken?
     @State private var attachmentSource: ChatAttachmentSource?
     @State private var attachmentPreview: URL?
     @State private var cameraAccessDenied = false
@@ -20,11 +24,13 @@ struct KonturRootView: View {
     @State private var answerPreview: AnswerPreview?
     @State private var transcriptScrollPhase = ScrollPhase.idle
     @State private var transcriptFollowsEnd = true
-    @FocusState private var composerFocused: Bool
+    @State private var composerFocused = false
 
     private enum Destination: Hashable {
         case models
         case catalog
+        case skills
+        case skill(String)
         case tools
         case settings
     }
@@ -72,6 +78,10 @@ struct KonturRootView: View {
                             startsInCatalog: page == .catalog,
                             onSelect: { selectedModelID = $0.id }
                         )
+                    case .skills:
+                        SkillsView(library: skillLibrary)
+                    case .skill(let name):
+                        SkillsView(library: skillLibrary, initialSkillName: name)
                     case .tools:
                         ChatToolsView(preferences: .shared)
                     case .settings:
@@ -105,7 +115,7 @@ struct KonturRootView: View {
                 transcript
                     .id(chat.currentChatID)
             }
-            composer
+            composer.layoutPriority(1)
         }
         .allowsHitTesting(!historyIsOpen && answerPreview == nil)
         .accessibilityHidden(historyIsOpen || answerPreview != nil)
@@ -128,7 +138,11 @@ struct KonturRootView: View {
         .background(KonturTheme.background.ignoresSafeArea())
         .modifier(ChatAttachmentPicker(source: $attachmentSource, draft: attachmentDraft))
         .quickLookPreview($attachmentPreview)
+        .onChange(of: composerMention) { _, token in
+            if dismissedMention != token { dismissedMention = nil }
+        }
         .onChange(of: chat.currentChatID) { _, _ in
+            dismissedMention = nil
             transcriptScrollPhase = .idle
             transcriptFollowsEnd = true
             attachmentDraft.discard()
@@ -316,7 +330,7 @@ struct KonturRootView: View {
                         ChatAttachmentTile(attachment: attachment, onPreview: { preview(attachment) })
                     }
                     if !message.text.isEmpty {
-                        Text(message.text)
+                        Text(highlightedUserText(message))
                             .textSelection(.enabled)
                             .padding(.horizontal, 15)
                             .padding(.vertical, 11)
@@ -330,30 +344,84 @@ struct KonturRootView: View {
                 message: message,
                 isGenerating: chat.isGenerating && message.id == chat.messages.last?.id,
                 openAnswerPreview: openAnswerPreview,
-                previewAttachment: preview
+                previewAttachment: preview,
+                openSkill: openSkill
             )
             .equatable()
         }
     }
 
+    private func highlightedUserText(_ message: ChatMessage) -> AttributedString {
+        var formatted = AttributedString(message.text)
+        for match in SkillMentions.matches(in: message.text, skills: message.skills) {
+            guard let stringRange = Range(match.range, in: message.text),
+                  let range = Range(stringRange, in: formatted) else { continue }
+            formatted[range][AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self] = KonturTheme.accent
+        }
+        return formatted
+    }
+
+    private var composerMention: SkillMentions.ActiveToken? {
+        guard composerFocused else { return nil }
+        return SkillMentions.activeToken(in: draft, selection: composerSelection)
+    }
+
+    private func selectSkill(_ skill: ChatSkill, replacing token: SkillMentions.ActiveToken) {
+        if composerEditor.insert(skill, replacing: token) {
+            composerFocused = true
+            // At a punctuation boundary the completed token remains under the
+            // caret. Close its menu until the user edits or moves the caret.
+            dismissedMention = composerEditor.activeToken
+        }
+    }
+
+    private func openSkill(_ name: String) {
+        present(skillLibrary.skill(named: name) == nil ? .skills : .skill(name))
+    }
+
     private var composer: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if let token = composerMention, token != dismissedMention {
+                SkillMentionSuggestions(
+                    matches: SkillMentions.suggestions(for: token.query, skills: skillLibrary.skills),
+                    libraryIsEmpty: skillLibrary.skills.isEmpty,
+                    onSelect: { selectSkill($0, replacing: token) },
+                    onManage: { present(.skills) },
+                    onDismiss: { dismissedMention = token }
+                )
+            }
+            composerPanel.layoutPriority(1)
+        }
+        .frame(maxWidth: 720)
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 18)
+        .padding(.vertical, 8)
+        .background(KonturTheme.background)
+    }
+
+    private var composerPanel: some View {
         VStack(alignment: .leading, spacing: 5) {
             if !attachmentDraft.attachments.isEmpty || attachmentDraft.isImporting {
                 composerAttachments
             }
             HStack(alignment: .bottom, spacing: 7) {
                 attachmentMenu
-                TextField(
-                    "Сообщение",
-                    text: $draft,
-                    prompt: Text("Сообщение").foregroundColor(KonturTheme.muted),
-                    axis: .vertical
-                )
-                .foregroundStyle(KonturTheme.text)
-                .focused($composerFocused)
-                .lineLimit(1...5)
+                ZStack(alignment: .topLeading) {
+                    if draft.isEmpty {
+                        Text("Сообщение")
+                            .font(.body)
+                            .foregroundStyle(KonturTheme.muted)
+                            .allowsHitTesting(false)
+                            .accessibilityHidden(true)
+                    }
+                    SkillComposerTextView(
+                        text: $draft, selection: $composerSelection,
+                        isFocused: $composerFocused, skills: skillLibrary.skills,
+                        editor: composerEditor
+                    )
+                    .frame(maxWidth: .infinity)
+                }
                 .padding(.vertical, 11)
-                .accessibilityIdentifier("chatInput")
 
                 if chat.isGenerating {
                     composerButton(title: "Остановить ответ", icon: "stop.fill", enabled: true) {
@@ -369,11 +437,12 @@ struct KonturRootView: View {
         }
         .padding(.vertical, 7)
         .modifier(KonturPanel(cornerRadius: 23))
-        .frame(maxWidth: 720)
-        .frame(maxWidth: .infinity)
-        .padding(.horizontal, 18)
-        .padding(.vertical, 8)
-        .background(KonturTheme.background)
+    }
+
+    private func clearDraft() {
+        draft = ""
+        composerSelection = NSRange(location: 0, length: 0)
+        dismissedMention = nil
     }
 
     private var composerAttachments: some View {
@@ -475,7 +544,7 @@ struct KonturRootView: View {
             return
         }
         if chat.send(trimmedDraft, attachments: attachmentDraft.attachments, using: selected) {
-            draft = ""
+            clearDraft()
             attachmentDraft.didSend()
             composerFocused = false
         }
@@ -510,6 +579,7 @@ struct KonturRootView: View {
                         onOpen: selectChat,
                         onDelete: deleteChat,
                         onModels: { present(.models) },
+                        onSkills: { present(.skills) },
                         onTools: { present(.tools) },
                         onSettings: { present(.settings) }
                     )
@@ -533,7 +603,7 @@ struct KonturRootView: View {
 
     private func startChat() {
         chat.newChat()
-        draft = ""
+        clearDraft()
         composerFocused = false
         setHistoryOpen(false)
     }
@@ -541,13 +611,13 @@ struct KonturRootView: View {
     private func selectChat(_ id: UUID) {
         if id != chat.currentChatID {
             chat.openChat(id)
-            draft = ""
+            clearDraft()
         }
         setHistoryOpen(false)
     }
 
     private func deleteChat(_ id: UUID) {
-        if id == chat.currentChatID { draft = "" }
+        if id == chat.currentChatID { clearDraft() }
         chat.deleteChat(id)
     }
 }

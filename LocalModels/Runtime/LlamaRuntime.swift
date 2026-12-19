@@ -26,11 +26,13 @@ struct LlamaMessage: Sendable {
     let role: String
     let content: String
     let attachments: [Attachment]
+    let skills: [ChatSkill]
 
-    init(role: String, content: String, attachments: [Attachment] = []) {
+    init(role: String, content: String, attachments: [Attachment] = [], skills: [ChatSkill] = []) {
         self.role = role
         self.content = content
         self.attachments = attachments
+        self.skills = skills
     }
 }
 
@@ -115,10 +117,11 @@ final class LlamaRuntime: @unchecked Sendable {
     func generateToolRequest(
         modelURL: URL,
         message: LlamaMessage,
-        grammar: String
+        grammar: String,
+        maxTokens: Int = 1152
     ) async throws -> String {
         let output = stream(
-            modelURL: modelURL, messages: [message], maxTokens: 1152, useGPU: true,
+            modelURL: modelURL, messages: [message], maxTokens: maxTokens, useGPU: true,
             enableReasoning: false, grammar: grammar
         ) { delta -> String? in
             if case let .answer(text) = delta { return text }
@@ -403,7 +406,7 @@ final class LlamaRuntime: @unchecked Sendable {
     }
 
     private func promptTokens(
-        _ messages: [LlamaMessage],
+        _ inputMessages: [LlamaMessage],
         model: OpaquePointer,
         vocabulary: OpaquePointer,
         limit: Int,
@@ -411,6 +414,15 @@ final class LlamaRuntime: @unchecked Sendable {
         enableReasoning: Bool,
         cancellation: GenerationCancellation
     ) throws -> (tokens: [llama_token], format: LlamaOutputFormat, startsInReasoning: Bool) {
+        // Keep invoked skills with their user turn. They are required instructions,
+        // so context fitting can drop old turns but cannot silently shorten them.
+        let messages = inputMessages.map { message in
+            guard message.role == "user", !message.skills.isEmpty else { return message }
+            let content = SkillPrompt.content(for: message.content, skills: message.skills) {
+                attachmentLiteral($0, vocabulary: vocabulary)
+            }
+            return LlamaMessage(role: message.role, content: content, attachments: message.attachments)
+        }
         guard let lastUser = messages.lastIndex(where: { $0.role == "user" }) else {
             throw LlamaError.invalidPrompt
         }

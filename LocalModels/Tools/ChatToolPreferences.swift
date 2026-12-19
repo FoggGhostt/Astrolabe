@@ -6,6 +6,7 @@ enum ChatTool: String, CaseIterable, Codable, Sendable {
     case webSearch = "web_search"
     case fetchURL = "fetch_url"
     case latexPDF = "latex_pdf"
+    case writeSkill = "write_skill"
 
     var title: String {
         switch self {
@@ -13,6 +14,7 @@ enum ChatTool: String, CaseIterable, Codable, Sendable {
         case .webSearch: "Поиск в интернете"
         case .fetchURL: "Чтение веб-страницы"
         case .latexPDF: "PDF из LaTeX"
+        case .writeSkill: "Написание скилла"
         }
     }
 
@@ -26,6 +28,8 @@ enum ChatTool: String, CaseIterable, Codable, Sendable {
             "Читает общедоступную HTTPS-страницу, находит нужные разделы и при необходимости переходит по найденным на странице ссылкам для ответа на запрос."
         case .latexPDF:
             "Собирает PDF из вставленного LaTeX или файла .tex и его ресурсов на iPhone. Используй, когда пользователь просит создать PDF. Для готового вложения укажи его точное имя в main_file. Для готового LaTeX в UTF-8 передай source. Если документ нужно написать по запросу, укажи null для source и main_file. Движок по умолчанию — pdfLaTeX; передавай engine: null, если пользователь явно не указал движок."
+        case .writeSkill:
+            "Создаёт локальный скилл по запросу пользователя и сохраняет его в библиотеке скиллов. Передай уникальное имя name без @, название title, краткое описание description и инструкции для модели в instructions."
         }
     }
 }

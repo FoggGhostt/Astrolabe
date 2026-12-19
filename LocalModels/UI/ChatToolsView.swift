@@ -75,6 +75,10 @@ struct ChatToolsView: View {
                 Text("Вставьте LaTeX или прикрепите .tex и связанные файлы. Готовый PDF появится в чате.")
                     .font(.caption)
                     .foregroundStyle(KonturTheme.muted)
+            } else if tool == .writeSkill {
+                Text("Готовый скилл сразу появится в списке и станет доступен по @. Его можно открыть и отредактировать.")
+                    .font(.caption)
+                    .foregroundStyle(KonturTheme.muted)
             }
         }
         .padding(14)

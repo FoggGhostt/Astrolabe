@@ -17,6 +17,7 @@ struct ChatToolActivity: Codable, Equatable {
     var sources: [URL]?
     var artifact: ChatAttachment?
     var progress: String?
+    var createdSkill: ChatSkill?
 }
 
 @MainActor
@@ -48,6 +49,9 @@ enum ChatToolRunner {
             request: request, messages: messages, enabled: preferences.enabledTools,
             hasLaTeXAttachment: !laTeXFiles(in: pdfAttachments).isEmpty
         ) {
+        case .writeSkill:
+            try await writeSkill(modelURL: modelURL, request: request, messages: messages, update: update)
+            return nil
         case .search(let query):
             call = .search(query)
             taskRequest = request
@@ -67,7 +71,8 @@ enum ChatToolRunner {
             guard !tools.isEmpty, let modelURL else { return messages }
             let prompt = selectionPrompt(
                 tools: tools, preferences: preferences,
-                request: request, attachments: attachments, pdfAttachments: pdfAttachments
+                request: request, attachments: attachments, pdfAttachments: pdfAttachments,
+                skills: messages.last?.skills ?? []
             )
             let response: String
             do {
@@ -163,7 +168,91 @@ enum ChatToolRunner {
             Запрос пользователя:
             \(turn.content)
             """
-            return Array(messages.dropLast()) + [LlamaMessage(role: turn.role, content: content, attachments: turn.attachments)]
+            return Array(messages.dropLast()) + [LlamaMessage(
+                role: turn.role, content: content, attachments: turn.attachments, skills: turn.skills
+            )]
+        }
+    }
+
+    private static func writeSkill(
+        modelURL: URL?, request: String, messages: [LlamaMessage], update: (ChatToolActivity) -> Void
+    ) async throws {
+        let preferences = ChatToolPreferences.shared
+        guard preferences.isEnabled(.writeSkill) else {
+            update(ChatToolActivity(tool: .writeSkill, status: .failed, error: "Включи «Написание скилла» в разделе «Инструменты»."))
+            return
+        }
+        guard let modelURL else {
+            update(ChatToolActivity(tool: .writeSkill, status: .failed, error: "Выбери модель, чтобы она подготовила скилл."))
+            return
+        }
+        try Task.checkCancellation()
+        update(ChatToolActivity(tool: .writeSkill, status: .running, progress: "Готовлю инструкции…"))
+        do {
+            let explicitName = ChatToolIntent.requestedSkillName(in: request)
+            if let explicitName {
+                guard ChatSkill.isValidName(explicitName) else { throw SkillLibraryError.invalidName }
+                guard SkillLibrary.shared.skill(named: explicitName) == nil else {
+                    throw SkillLibraryError.duplicate(explicitName)
+                }
+            }
+            let prompt = skillPrompt(request: request, messages: messages, explicitName: explicitName, preferences: preferences)
+            let response = try await LlamaRuntime.shared.generateToolRequest(
+                modelURL: modelURL, message: prompt, grammar: grammar(for: [.writeSkill], allowNone: false), maxTokens: 4096
+            )
+            try Task.checkCancellation()
+            guard let draft = try? JSONDecoder().decode(SkillWriteRequest.self, from: Data(response.utf8)) else {
+                throw SkillCreationError.incompleteRequest
+            }
+            guard preferences.isEnabled(.writeSkill) else {
+                update(ChatToolActivity(tool: .writeSkill, status: .failed,
+                                        error: "Написание скилла выключено в разделе «Инструменты»."))
+                return
+            }
+            let skill = draft.skill(requestedName: explicitName)
+            update(ChatToolActivity(tool: .writeSkill, status: .running, progress: "Сохраняю скилл…"))
+            try Task.checkCancellation()
+            // Creation is synchronous on the main actor. No suspension separates the cancellation
+            // check, durable library update and publication of the successful result.
+            let saved = try SkillLibrary.shared.create(skill)
+            update(ChatToolActivity(tool: .writeSkill, status: .completed, createdSkill: saved))
+        } catch {
+            try Task.checkCancellation()
+            update(ChatToolActivity(tool: .writeSkill, status: .failed, error: excerpt(error.localizedDescription, limit: 500)))
+        }
+    }
+
+    private static func skillPrompt(
+        request: String, messages: [LlamaMessage], explicitName: String?, preferences: ChatToolPreferences
+    ) -> LlamaMessage {
+        let latest = messages.last
+        var attachments = latest?.attachments ?? []
+        let earlier = messages.dropLast().suffix(6).map { message in
+            "\(message.role == "user" ? "Пользователь" : "Ассистент"):\n\(message.content)"
+        }.joined(separator: "\n\n")
+        if !earlier.isEmpty {
+            attachments.append(.init(name: "Предыдущие сообщения для контекста", text: earlier))
+        }
+        let description = preferences.description(for: .writeSkill)
+        let customDescription = description == ChatTool.writeSkill.defaultDescription ? nil : description
+        return LlamaMessage(
+            role: "user",
+            content: SkillWriteRequest.creationPrompt(
+                request: request, requestedName: explicitName, customDescription: customDescription
+            ),
+            attachments: attachments,
+            skills: latest?.skills ?? []
+        )
+    }
+
+    private enum SkillCreationError: LocalizedError {
+        case incompleteRequest
+
+        var errorDescription: String? {
+            switch self {
+            case .incompleteRequest:
+                "Модель не завершила запрос на создание скилла. Попробуй сократить инструкции или выбрать другую модель."
+            }
         }
     }
 
@@ -172,7 +261,8 @@ enum ChatToolRunner {
         preferences: ChatToolPreferences,
         request: String,
         attachments: [ChatAttachment],
-        pdfAttachments: [ChatAttachment]
+        pdfAttachments: [ChatAttachment],
+        skills: [ChatSkill]
     ) -> LlamaMessage {
         let definitions = tools.map { tool in
             "\(tool.rawValue)\n\(preferences.description(for: tool))\nФормат: \(tool.requestExample)"
@@ -202,7 +292,7 @@ enum ChatToolRunner {
 
             \(definitions)
             """,
-            attachments: context
+            attachments: context, skills: skills
         )
     }
 
@@ -609,7 +699,7 @@ enum ChatToolRunner {
             User request:
             \#(excerpt(requestText, limit: compact ? 600 : 1600))
             """#,
-            attachments: attachments)
+            attachments: attachments, skills: messages.last?.skills ?? [])
         return try await laTeXResponse(modelURL: modelURL, messages: [prompt])
     }
 
@@ -648,7 +738,7 @@ enum ChatToolRunner {
             \#(userRequest)
             \#(feedback)
             """#,
-            attachments: last?.attachments ?? [])
+            attachments: last?.attachments ?? [], skills: last?.skills ?? [])
         return try await laTeXResponse(modelURL: modelURL, messages: compact ? [prompt] : Array(messages.dropLast()) + [prompt])
     }
 
@@ -699,7 +789,7 @@ enum ChatToolRunner {
             [LlamaMessage.Attachment(name: $0.rawValue, text: text, isToolResult: true, usesFullContext: $0 == .fetchURL)]
         } ?? []
         let enriched = LlamaMessage(
-            role: request.role, content: content, attachments: request.attachments + results
+            role: request.role, content: content, attachments: request.attachments + results, skills: request.skills
         )
         return Array(messages.dropLast()) + [enriched]
     }
@@ -712,14 +802,18 @@ enum ChatToolRunner {
         return String(decoding: bytes[..<end], as: UTF8.self) + "\n[Фрагмент сокращён]"
     }
 
-    private static func grammar(for tools: [ChatTool]) -> String {
-        let options = ([#""\"none\"""#] + tools.map(\.grammarOption)).joined(separator: " | ")
-        return #"""
+    private static func grammar(for tools: [ChatTool], allowNone: Bool = true) -> String {
+        let options = ((allowNone ? [#""\"none\"""#] : []) + tools.map(\.grammarOption)).joined(separator: " | ")
+        var grammar = #"""
         root ::= "{" ws "\"tool\"" ws ":" ws (\#(options)) ws "}"
         ws ::= [ \t\r\n]{0,8}
         string ::= "\"" ([^"\\\x00-\x1F] | "\\" (["\\/bfnrt] | "u" [0-9a-fA-F]{4}))* "\""
         nullable ::= string | "null"
         """#
+        if tools.contains(.writeSkill) {
+            grammar += "\n" + SkillWriteRequest.nameGrammar
+        }
+        return grammar
     }
 
     private enum Call: Decodable {
@@ -803,6 +897,7 @@ private extension ChatTool {
         case .webSearch: #"{"tool":"web_search","query":"запрос для поиска"}"#
         case .fetchURL: #"{"tool":"fetch_url","url":"https://example.com/"}"#
         case .latexPDF: #"{"tool":"latex_pdf","source":null,"main_file":"main.tex","engine":null}"#
+        case .writeSkill: SkillWriteRequest.requestSchema
         }
     }
 
@@ -816,6 +911,8 @@ private extension ChatTool {
             #""\"fetch_url\"" ws "," ws "\"url\"" ws ":" ws string"#
         case .latexPDF:
             #""\"latex_pdf\"" ws "," ws "\"source\"" ws ":" ws nullable ws "," ws "\"main_file\"" ws ":" ws nullable ws "," ws "\"engine\"" ws ":" ws nullable"#
+        case .writeSkill:
+            SkillWriteRequest.grammarOption
         }
     }
 }

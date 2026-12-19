@@ -7,8 +7,23 @@ struct AssistantMessageView: View, Equatable {
     let isGenerating: Bool
     let openAnswerPreview: (AnswerPreview) -> Void
     let previewAttachment: (ChatAttachment) -> Void
+    let openSkill: (String) -> Void
+    @ObservedObject private var skillLibrary = SkillLibrary.shared
     @State private var copyCount = 0
     @State private var latexDetailsExpanded = false
+
+    init(
+        message: ChatMessage, isGenerating: Bool,
+        openAnswerPreview: @escaping (AnswerPreview) -> Void,
+        previewAttachment: @escaping (ChatAttachment) -> Void,
+        openSkill: @escaping (String) -> Void
+    ) {
+        self.message = message
+        self.isGenerating = isGenerating
+        self.openAnswerPreview = openAnswerPreview
+        self.previewAttachment = previewAttachment
+        self.openSkill = openSkill
+    }
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.message == rhs.message && lhs.isGenerating == rhs.isGenerating
@@ -29,7 +44,12 @@ struct AssistantMessageView: View, Equatable {
                 if let artifact = activity.artifact {
                     pdfCard(artifact)
                 }
-                if let url = activity.searchURL {
+                if activity.tool == .writeSkill {
+                    toolStatus(activity)
+                    if let skill = activity.createdSkill {
+                        skillCard(skill)
+                    }
+                } else if let url = activity.searchURL {
                     googleSearchLink(url)
                 } else if activity.tool == .latexPDF {
                     latexDetails(activity)
@@ -72,7 +92,8 @@ struct AssistantMessageView: View, Equatable {
             if hasAnswer {
                 PreviewableAnswer(text: message.text, presentAnswerPreview: openAnswerPreview)
             } else if reasoning == nil && isGenerating && message.toolActivity?.status != .running &&
-                        message.toolActivity?.searchURL == nil && message.toolActivity?.artifact == nil {
+                        message.toolActivity?.searchURL == nil && message.toolActivity?.artifact == nil &&
+                        message.toolActivity?.createdSkill == nil {
                 HStack(spacing: 8) {
                     ProgressView().tint(KonturTheme.accent)
                     Text("Подготовка ответа…")
@@ -82,6 +103,7 @@ struct AssistantMessageView: View, Equatable {
             } else if !isGenerating && message.reachedContextLimit != true &&
                         message.toolActivity?.searchURL == nil &&
                         message.toolActivity?.artifact == nil &&
+                        message.toolActivity?.createdSkill == nil &&
                         message.toolActivity?.status != .failed && message.toolActivity?.status != .cancelled {
                 Text("Финальный ответ не был сгенерирован.")
                     .font(.subheadline)
@@ -220,10 +242,66 @@ struct AssistantMessageView: View, Equatable {
         .accessibilityIdentifier("openGoogleSearchResults")
     }
 
+    private func skillCard(_ snapshot: ChatSkill) -> some View {
+        let current = skillLibrary.skill(named: snapshot.name)
+        let skill = current ?? snapshot
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 10) {
+                Image(systemName: "doc.text")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(KonturTheme.accent)
+                    .frame(width: 34, height: 34)
+                    .background(KonturTheme.accent.opacity(0.10), in: RoundedRectangle(cornerRadius: 9))
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(skill.title)
+                        .font(.subheadline.weight(.semibold))
+                    Text(skill.mention)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(KonturTheme.muted)
+                }
+                Spacer(minLength: 0)
+                if current != nil {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(KonturTheme.green)
+                        .accessibilityHidden(true)
+                }
+            }
+            Text(skill.description)
+                .font(.caption)
+                .foregroundStyle(KonturTheme.muted)
+            Divider().overlay(KonturTheme.line)
+            Button {
+                openSkill(skill.name)
+            } label: {
+                HStack {
+                    Label(current == nil ? "Скилл удалён" : "Открыть и редактировать", systemImage: "square.and.pencil")
+                        .font(.subheadline.weight(.semibold))
+                    Spacer(minLength: 0)
+                    if current != nil {
+                        Image(systemName: "chevron.right")
+                            .font(.caption.weight(.semibold))
+                    }
+                }
+                .foregroundStyle(current == nil ? KonturTheme.muted : KonturTheme.accent)
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(current == nil)
+            .accessibilityIdentifier("openCreatedSkill")
+        }
+        .padding(12)
+        .background(KonturTheme.raised, in: RoundedRectangle(cornerRadius: 12))
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("createdSkillCard")
+    }
+
     private func toolStatus(_ activity: ChatToolActivity) -> some View {
         let status: String = switch activity.status {
         case .running where activity.tool == .webSearch: "Ищу в Google…"
         case .running where activity.tool == .latexPDF: activity.progress ?? "Собираю PDF…"
+        case .running where activity.tool == .writeSkill: activity.progress ?? "Выполняется…"
         case .running: activity.sources?.isEmpty == false ? "Читаю ссылки…" : "Выполняется…"
         case .completed: "Готово"
         case .failed: "Ошибка"

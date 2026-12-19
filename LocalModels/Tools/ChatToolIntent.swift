@@ -6,6 +6,7 @@ enum ChatToolIntent {
         case search(String)
         case read(URL, request: String)
         case latexPDF(source: String?, engine: String?, requiresSource: Bool)
+        case writeSkill
         case unavailable(ChatTool)
         case missingAddress
     }
@@ -14,6 +15,9 @@ enum ChatToolIntent {
         request: String, messages: [LlamaMessage], enabled: [ChatTool], hasLaTeXAttachment: Bool = false
     ) -> Route {
         let current = UserRequest(request)
+        if current.requestsSkillCreation {
+            return enabled.contains(.writeSkill) ? .writeSkill : .unavailable(.writeSkill)
+        }
         let latexInput = LaTeXInput.extract(from: request)
         let pdfRequest = latexInput.map { UserRequest($0.request) } ?? current
         let hasLaTeXSource = latexInput != nil || hasLaTeXAttachment
@@ -21,7 +25,9 @@ enum ChatToolIntent {
             guard enabled.contains(.latexPDF) else { return .unavailable(.latexPDF) }
             return .latexPDF(source: latexInput?.source, engine: pdfRequest.texEngine, requiresSource: pdfRequest.requiresLaTeXSource)
         }
-        let explicitlyRequested = ChatTool.allCases.filter { $0 != .latexPDF && current.explicitlyRequests($0) }
+        let explicitlyRequested = ChatTool.allCases.filter {
+            $0 != .latexPDF && $0 != .writeSkill && current.explicitlyRequests($0)
+        }
         if explicitlyRequested.allSatisfy({ $0 == .webSearch }), let query = current.directSearchQuery {
             return enabled.contains(.webSearch) ? .search(query) : .unavailable(.webSearch)
         }
@@ -62,8 +68,28 @@ enum ChatToolIntent {
             case .fetchURL: canReadSuppliedAddress
             case .webSearch: canOfferSearch
             case .latexPDF: pdfRequest.canOfferLaTeXPDF
+            case .writeSkill: false
             }
         })
+    }
+
+    /// Honor an explicitly provided alias instead of letting the model silently choose another name.
+    static func requestedSkillName(in request: String) -> String? {
+        let target = #"\b(?:скилл?|навык|skill)(?:\s+[\"«][^\"»\r\n]+[\"»])?\s*"#
+        let name = #"([a-z0-9_-]+)(?![\p{L}\p{N}_-])"#
+        let patterns = [
+            target + #"(?:с\s+именем|под\s+именем|named|whose\s+name\s+is|with\s+(?:the\s+)?name)\s*[:=]?\s*[`\"«]?@?"# + name,
+            target + #"(?:\(\s*)?@"# + name,
+            #"\b(?:назови(?:\s+его)?|name\s+it)\s+[`\"«]?@?"# + name,
+            #"(?:^|[.!?;]\s*)(?:имя|команда|идентификатор|name|command|id)\s*[:=]\s*[`\"«]?@?"# + name,
+        ]
+        for pattern in patterns {
+            guard let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive),
+                  let match = regex.firstMatch(in: request, range: NSRange(request.startIndex..., in: request)),
+                  let name = Range(match.range(at: 1), in: request) else { continue }
+            return request[name].lowercased()
+        }
+        return nil
     }
 
     static func suppliedLaTeX(in text: String) -> String? {
@@ -178,6 +204,26 @@ enum ChatToolIntent {
             matches(#"^\s*(?:привет(?:ствую)?|добрый\s+(?:день|вечер)|здравствуйте|здравствуй|hi|hello|hey|good\s+(?:morning|afternoon|evening))(?:[\s!,.-]*(?:как\s+дела|how\s+are\s+you))?[\s,!?\.]*$"#)
         }
 
+        var requestsSkillCreation: Bool {
+            // Write access is offered only for explicit creation commands, never when the model
+            // happens to see a skill reference or instructions in the selected skill's content.
+            if matches(#"\b(?:только\s+(?:покажи|напиши)\s+(?:текст|пример)|(?:do\s+not|don['’]t)\s+save\s+(?:it|the\s+skill)|without\s+saving\s+(?:it|the\s+skill))\b|\bне\s+сохраняй\s*(?:его|скилл)?\s*[.!?]*$"#) {
+                return false
+            }
+            let russian = #"^\s*(?:пожалуйста\s*,?\s*)?(?:(?:можешь|можете|прошу|нужно|хочу|помоги)\s+(?:мне\s+)?(?:создать|написать|сделать|составить|сформировать|подготовить|сгенерировать|добавить|сохранить)|(?:я\s+)?хочу\s*,?\s+чтобы\s+ты\s+(?:создал|написал|сделал|составил)|(?:создай|напиши|сделай|составь|сформируй|подготовь|сгенерируй|добавь|сохрани)(?:те)?)\b(?:\s*,?\s+(?:мне|нам|пожалуйста|новый|локальный|пользовательский|кастомный)){0,5}\s*,?\s+(?:скилл?|навык|SKILL\.md)\b"#
+            let english = #"^\s*(?:please\s*,?\s*)?(?:(?:can|could|would)\s+you\s+|i\s+(?:want|need)\s+you\s+to\s+|i['’]d\s+like\s+you\s+to\s+)?(?:please\s+)?(?:create|write|make|generate|build|add|save)\b(?:\s+(?:me|us|please|an?|the|new|local|custom|reusable)){0,5}\s+(?:skill\b(?!\s+(?:command|invocation|description|documentation|tutorial|guide|example|usage)\b)|SKILL\.md\b)"#
+            let toolCall = #"^\s*(?:(?:пожалуйста|please)\s*,?\s*)?(?:вызови(?:те)?|используй(?:те)?|запусти(?:те)?|use|call|run|execute)\s+(?:the\s+)?[`\"«]?write_skill\b"#
+            let saveExisting = #"^\s*(?:пожалуйста\s*,?\s*|please\s*,?\s*)?(?:сохрани(?:те)?|оформи(?:те)?|преврати(?:те)?|save|turn|convert)\b[^.!?\n]{1,90}\b(?:как|в|as|into)\s+(?:(?:новый|new|an?|the)\s+)?(?:скилл?|навык|skill|SKILL\.md)\b"#
+            // A user can invoke one or more existing skills before asking to write a new one.
+            let command = prose.replacingOccurrences(
+                of: #"^\s*(?:@[a-z0-9]+(?:-[a-z0-9]+)*\s+)+"#, with: "",
+                options: [.regularExpression, .caseInsensitive]
+            )
+            return [russian, english, toolCall, saveExisting].contains {
+                command.range(of: $0, options: [.regularExpression, .caseInsensitive]) != nil
+            }
+        }
+
         var blocksReading: Bool {
             matches(#"\b(?:не\s+(?:(?:надо|нужно|следует)\s+)?(?:читай\w*|прочитай\w*|читать|прочитать|открывай\w*|открой\w*|открывать|переходи\w*|перейди\w*|переходить|ходи\w*|заходи\w*)|(?:не\s+(?:используй\w*|вызови\w*)|а\s+не|без)\s+(?:fetch_url|чтени[ея]\s+(?:веб[ -])?(?:страниц\w*|ссыл\w*))|(?:do\s+not|don['’]t)\s+(?:read|open|follow|fetch|use\s+fetch_url)|without\s+(?:reading|opening|following))\b"#)
         }
@@ -237,6 +283,7 @@ enum ChatToolIntent {
             case .webSearch: #"web_search|поиск\w*|google|гугл\w*"#
             case .fetchURL: #"fetch_url|чтени[ея]\s+(?:веб[ -])?(?:страниц\w*|ссыл\w*)|получ(?:е)?ни[ея]\s+ссылк\w*"#
             case .latexPDF: #"latex_pdf"#
+            case .writeSkill: #"write_skill"#
             }
             let command = #"\b(?:use|call|run|execute|вызови\w*|используй\w*|запусти\w*|выбери\w*)\s+(?:the\s+)?[`"«]?(?:\#(names))\b"#
             switch tool {
@@ -246,6 +293,8 @@ enum ChatToolIntent {
                 return !blocksReading && matches(command)
             case .latexPDF:
                 return !blocksLaTeXPDF && matches(command)
+            case .writeSkill:
+                return requestsSkillCreation
             case .webSearch:
                 return !blocksSearch && (matches(command) || matches(
                     #"\b(?:найди\w*|поищи\w*|посмотри\w*|открой\w*|search|find|look\s+up)\s+[^.!?\n]*?\b(?:в|через|on|with|using|via)\s+(?:google|гугл\w*)\b|^\s*(?:погугли\b|google\s+)"#

@@ -8,6 +8,7 @@ struct ChatHistoryDrawer: View {
     let onOpen: (UUID) -> Void
     let onDelete: (UUID) -> Void
     let onModels: () -> Void
+    let onSkills: () -> Void
     let onTools: () -> Void
     let onSettings: () -> Void
 
@@ -127,6 +128,7 @@ struct ChatHistoryDrawer: View {
     private var drawerActions: some View {
         VStack(spacing: 8) {
             footerButton("Управление моделями", icon: "square.stack", id: "openModelManager", action: onModels)
+            footerButton("Скиллы", icon: "doc.text", id: "openSkills", action: onSkills)
             footerButton("Инструменты", icon: "wrench.and.screwdriver", id: "openChatTools", action: onTools)
             footerButton("Настройки", icon: "gearshape", id: "openAppSettings", action: onSettings)
         }

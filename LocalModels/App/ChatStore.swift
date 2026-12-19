@@ -14,8 +14,10 @@ struct ChatMessage: Codable, Equatable, Identifiable {
     var reachedContextLimit: Bool?
     var toolActivity: ChatToolActivity?
     private let storedAttachments: [ChatAttachment]?
+    private let storedSkills: [ChatSkill]?
 
     var attachments: [ChatAttachment] { storedAttachments ?? [] }
+    var skills: [ChatSkill] { storedSkills ?? [] }
     var fileReferences: [ChatAttachment] {
         guard let artifact = toolActivity?.artifact else { return attachments }
         return attachments + [artifact]
@@ -24,13 +26,15 @@ struct ChatMessage: Codable, Equatable, Identifiable {
     private enum CodingKeys: String, CodingKey {
         case id, role, text, reasoning, reachedContextLimit, toolActivity
         case storedAttachments = "attachments"
+        case storedSkills = "skills"
     }
 
-    init(_ role: Role, text: String, attachments: [ChatAttachment] = []) {
+    init(_ role: Role, text: String, attachments: [ChatAttachment] = [], skills: [ChatSkill] = []) {
         self.id = UUID()
         self.role = role
         self.text = text
         storedAttachments = attachments.isEmpty ? nil : attachments
+        storedSkills = skills.isEmpty ? nil : skills
     }
 }
 
@@ -114,7 +118,8 @@ final class ChatStore: ObservableObject {
         }
 
         errorMessage = nil
-        let message = ChatMessage(.user, text: prompt, attachments: attachments)
+        let selectedSkills = SkillMentions.resolve(in: prompt, skills: SkillLibrary.shared.skills)
+        let message = ChatMessage(.user, text: prompt, attachments: attachments, skills: selectedSkills)
         messages.append(message)
         guard saveCurrent() else {
             messages.removeLast()
@@ -137,6 +142,9 @@ final class ChatStore: ObservableObject {
                 ) { activity in
                     if generationID == reply.id, let last = messages.indices.last, messages[last].id == reply.id {
                         messages[last].toolActivity = activity
+                        if activity.status == .completed, let skill = activity.createdSkill {
+                            messages[last].text = "Готово. Скилл добавлен в «Скиллы». Теперь его можно вызвать через \(skill.mention)."
+                        }
                     }
                 }
                 try Task.checkCancellation()
@@ -217,6 +225,9 @@ final class ChatStore: ObservableObject {
             if text.isEmpty, let artifact = message.toolActivity?.artifact {
                 text = "Собран PDF-файл «\(artifact.name)»."
             }
+            if text.isEmpty, let skill = message.toolActivity?.createdSkill {
+                text = "Создан скилл «\(skill.title)» (\(skill.mention))."
+            }
             let attachments = message.attachments.map {
                 LlamaMessage.Attachment(name: $0.name, text: $0.extractedText, wasTruncated: $0.wasTextTruncated == true)
             }
@@ -224,9 +235,14 @@ final class ChatStore: ObservableObject {
             let role = message.role.rawValue
             if let previous = turns.last, previous.role == role {
                 let content = [previous.content, text].filter { !$0.isEmpty }.joined(separator: "\n\n")
-                turns[turns.count - 1] = LlamaMessage(role: role, content: content, attachments: previous.attachments + attachments)
+                let skills = previous.skills.filter { earlier in
+                    !message.skills.contains { $0.name == earlier.name }
+                } + message.skills
+                turns[turns.count - 1] = LlamaMessage(
+                    role: role, content: content, attachments: previous.attachments + attachments, skills: skills
+                )
             } else {
-                turns.append(LlamaMessage(role: role, content: text, attachments: attachments))
+                turns.append(LlamaMessage(role: role, content: text, attachments: attachments, skills: message.skills))
             }
         }
         return turns
