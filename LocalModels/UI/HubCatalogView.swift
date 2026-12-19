@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 struct HubCatalogView: View {
     @ObservedObject var library: ModelLibrary
@@ -14,51 +15,54 @@ struct HubCatalogView: View {
     }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 10) {
-                switch phase {
-                case .loading:
-                    ProgressView("Загрузка каталога…")
-                        .frame(maxWidth: .infinity, minHeight: 240)
-                case .results(let repositories) where repositories.isEmpty:
-                    ContentUnavailableView(
-                        "Модели не найдены",
-                        systemImage: "magnifyingglass",
-                        description: Text("Попробуйте название модели или автора.")
-                    )
-                    .frame(minHeight: 240)
-                case .results(let repositories):
-                    Text(searchTerm.isEmpty ? "Популярные GGUF-модели" : "Результаты поиска")
-                        .font(.headline)
-                        .accessibilityAddTraits(.isHeader)
-                        .padding(.horizontal, 3)
-                        .padding(.top, 5)
-                    LazyVStack(spacing: 0) {
-                        ForEach(repositories) { repository in
-                            HubRepositoryCatalogRow(
-                                repository: repository, library: library, device: $device,
-                                client: client, visibleBadges: visibleBadges
-                            )
-                            if repository.id != repositories.last?.id {
-                                rowDivider
+        VStack(spacing: 0) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 10) {
+                    switch phase {
+                    case .loading:
+                        ProgressView("Загрузка каталога…")
+                            .frame(maxWidth: .infinity, minHeight: 240)
+                    case .results(let repositories) where repositories.isEmpty:
+                        ContentUnavailableView(
+                            "Модели не найдены",
+                            systemImage: "magnifyingglass",
+                            description: Text("Попробуйте название модели или автора.")
+                        )
+                        .frame(minHeight: 240)
+                    case .results(let repositories):
+                        Text(searchTerm.isEmpty ? "Популярные GGUF-модели" : "Результаты поиска")
+                            .font(.headline)
+                            .accessibilityAddTraits(.isHeader)
+                            .padding(.horizontal, 3)
+                            .padding(.top, 5)
+                        LazyVStack(spacing: 0) {
+                            ForEach(repositories) { repository in
+                                HubRepositoryCatalogRow(
+                                    repository: repository, library: library, device: $device,
+                                    client: client, visibleBadges: visibleBadges
+                                )
+                                if repository.id != repositories.last?.id {
+                                    rowDivider
+                                }
                             }
                         }
+                        .modifier(KonturPanel())
+                    case .failure(let message):
+                        loadFailure(message) { retryNumber += 1 }
+                            .frame(minHeight: 240)
                     }
-                    .modifier(KonturPanel())
-                case .failure(let message):
-                    loadFailure(message) { retryNumber += 1 }
-                        .frame(minHeight: 240)
                 }
+                .padding(.horizontal, 18)
+                .padding(.vertical, 16)
+                .frame(maxWidth: 720)
+                .frame(maxWidth: .infinity)
             }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 16)
-            .frame(maxWidth: 720)
-            .frame(maxWidth: .infinity)
-        }
-        .background(KonturTheme.background.ignoresSafeArea())
-        .scrollBounceBehavior(.always)
-        .scrollDismissesKeyboard(.interactively)
-        .safeAreaInset(edge: .bottom, spacing: 0) {
+            .scrollBounceBehavior(.always)
+            .scrollDismissesKeyboard(.interactively)
+
+            // The search field is a sibling of the scroll view. Changing a scroll
+            // view's safe-area inset while UIKit tracks the keyboard can interrupt
+            // the interactive dismissal gesture and change the scroll offset.
             HubSearchBar(
                 query: $query,
                 label: "Поиск модели",
@@ -66,6 +70,7 @@ struct HubCatalogView: View {
                 identifier: "hubSearchInput"
             )
         }
+        .background(KonturTheme.background.ignoresSafeArea())
         .modifier(KonturNavigationBar(title: "Hugging Face"))
         .onAppear { device = .current }
         .task(id: SearchRequest(term: searchTerm, retry: retryNumber)) {
@@ -218,41 +223,41 @@ private struct HubRepositoryView: View {
     @State private var query = ""
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                VStack(alignment: .leading, spacing: 5) {
-                    ModelRepositoryLink(name: repository.name, repositoryID: repository.id)
-                        .font(.title2.weight(.bold))
-                    Text(repository.author)
-                        .font(.subheadline)
-                        .foregroundStyle(KonturTheme.muted)
-                    if visibleBadges.contains(.tools) {
-                        ModelToolSupportBadge(support: repository.toolSupport)
+        VStack(spacing: 0) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    VStack(alignment: .leading, spacing: 5) {
+                        ModelRepositoryLink(name: repository.name, repositoryID: repository.id)
+                            .font(.title2.weight(.bold))
+                        Text(repository.author)
+                            .font(.subheadline)
+                            .foregroundStyle(KonturTheme.muted)
+                        if visibleBadges.contains(.tools) {
+                            ModelToolSupportBadge(support: repository.toolSupport)
+                        }
+                    }
+                    switch phase {
+                    case .loading:
+                        ProgressView("Загрузка списка файлов…")
+                            .frame(maxWidth: .infinity, minHeight: 200)
+                    case .results(let files) where files.isEmpty:
+                        modelUnavailable
+                            .frame(minHeight: 220)
+                    case .results(let files):
+                        fileList(filteredFiles(files))
+                    case .failure(let message):
+                        loadFailure(message) { retryNumber += 1 }
+                            .frame(minHeight: 200)
                     }
                 }
-                switch phase {
-                case .loading:
-                    ProgressView("Загрузка списка файлов…")
-                        .frame(maxWidth: .infinity, minHeight: 200)
-                case .results(let files) where files.isEmpty:
-                    modelUnavailable
-                        .frame(minHeight: 220)
-                case .results(let files):
-                    fileList(filteredFiles(files))
-                case .failure(let message):
-                    loadFailure(message) { retryNumber += 1 }
-                        .frame(minHeight: 200)
-                }
+                .padding(.horizontal, 18)
+                .padding(.vertical, 16)
+                .frame(maxWidth: 720)
+                .frame(maxWidth: .infinity)
             }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 16)
-            .frame(maxWidth: 720)
-            .frame(maxWidth: .infinity)
-        }
-        .background(KonturTheme.background.ignoresSafeArea())
-        .scrollBounceBehavior(.always)
-        .scrollDismissesKeyboard(.interactively)
-        .safeAreaInset(edge: .bottom, spacing: 0) {
+            .scrollBounceBehavior(.always)
+            .scrollDismissesKeyboard(.interactively)
+
             if case .results(let files) = phase, !files.isEmpty {
                 HubSearchBar(
                     query: $query,
@@ -262,6 +267,7 @@ private struct HubRepositoryView: View {
                 )
             }
         }
+        .background(KonturTheme.background.ignoresSafeArea())
         .modifier(KonturNavigationBar(title: "Файлы модели", showsLargeTitle: false))
         .onAppear { device = .current }
         .task(id: retryNumber) {
@@ -407,11 +413,15 @@ private struct HubSearchBar: View {
     let prompt: String
     let identifier: String
     @FocusState private var searchFocused: Bool
+    @State private var keyboardVisible = false
+    @State private var isPresented = false
+
+    private var showsDismissButton: Bool { searchFocused || keyboardVisible }
 
     var body: some View {
         HStack(spacing: 8) {
             searchField
-            if searchFocused {
+            if showsDismissButton {
                 KonturIconButton(title: "Скрыть клавиатуру", icon: "keyboard.chevron.compact.down") {
                     searchFocused = false
                 }
@@ -423,6 +433,22 @@ private struct HubSearchBar: View {
         .padding(.horizontal, 18)
         .padding(.vertical, 8)
         .background(KonturTheme.background)
+        .background(HubKeyboardDismissPadding(active: isPresented && showsDismissButton))
+        .onAppear { isPresented = true }
+        .onDisappear { isPresented = false }
+        // Focus may be cleared when an interactive dismissal commits, before
+        // the keyboard finishes moving. Keep the search bar's geometry stable
+        // until the system completes the transition.
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in
+            if searchFocused { keyboardVisible = true }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidShowNotification)) { _ in
+            if searchFocused { keyboardVisible = true }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidHideNotification)) { _ in
+            keyboardVisible = false
+        }
+        .animation(.easeInOut(duration: 0.18), value: showsDismissButton)
     }
 
     private var searchField: some View {
@@ -453,6 +479,125 @@ private struct HubSearchBar: View {
         .padding(.horizontal, 13)
         .frame(minHeight: 48)
         .modifier(KonturPanel(cornerRadius: 17))
+    }
+}
+
+/// UIKit normally begins moving the keyboard only once the dragging touch
+/// intersects it. Include the search bar and nearby list area in that native
+/// interactive region, so the keyboard starts following a downward drag sooner.
+private struct HubKeyboardDismissPadding: UIViewRepresentable {
+    let active: Bool
+
+    func makeUIView(context: Context) -> HubKeyboardDismissPaddingView {
+        let view = HubKeyboardDismissPaddingView()
+        view.isUserInteractionEnabled = false
+        return view
+    }
+
+    func updateUIView(_ uiView: HubKeyboardDismissPaddingView, context: Context) {
+        uiView.active = active
+    }
+
+    static func dismantleUIView(_ uiView: HubKeyboardDismissPaddingView, coordinator: ()) {
+        uiView.active = false
+    }
+}
+
+private final class HubKeyboardDismissPaddingView: UIView {
+    var active = false {
+        didSet { if active != oldValue { updatePadding() } }
+    }
+
+    private let token = UUID()
+    private var guides: [UIKeyboardLayoutGuide] = []
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        updatePadding()
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        updatePadding()
+    }
+
+    private func updatePadding() {
+        guard active, let window else {
+            clearPadding()
+            return
+        }
+
+        // Resolve the hosting view which owns the keyboard/scroll hierarchy.
+        // The window guide covers SwiftUI hosts whose controller view is itself
+        // embedded inside a navigation controller.
+        var host: UIView?
+        var responder: UIResponder? = self
+        while let current = responder {
+            if let controller = current as? UIViewController,
+               let view = controller.viewIfLoaded, view.window === window,
+               view.bounds.height > bounds.height + 80 {
+                host = view
+                break
+            }
+            responder = current.next
+        }
+        var updatedGuides = [window.keyboardLayoutGuide]
+        if let root = window.rootViewController?.viewIfLoaded, root !== window {
+            updatedGuides.append(root.keyboardLayoutGuide)
+        }
+        if let host, !updatedGuides.contains(where: { $0 === host.keyboardLayoutGuide }) {
+            updatedGuides.append(host.keyboardLayoutGuide)
+        }
+        for guide in guides where !updatedGuides.contains(where: { $0 === guide }) {
+            HubKeyboardDismissOverrides.remove(token, from: guide)
+        }
+        guides = updatedGuides
+
+        // Cover the above-keyboard search bar and a small strip of the list.
+        // A much larger padding makes the keyboard leap when a drag begins
+        // well inside the extended hit region.
+        let padding = max(bounds.height, 48) + 18
+        for guide in guides { HubKeyboardDismissOverrides.set(padding, token: token, on: guide) }
+    }
+
+    private func clearPadding() {
+        for guide in guides { HubKeyboardDismissOverrides.remove(token, from: guide) }
+        guides.removeAll()
+    }
+}
+
+/// Both catalog destinations can temporarily share a hosting controller. Keep
+/// each override independent so closing one cannot restore the other's guide.
+@MainActor
+private enum HubKeyboardDismissOverrides {
+    private final class Entry {
+        let previousPadding: CGFloat
+        var paddings: [UUID: CGFloat] = [:]
+
+        init(previousPadding: CGFloat) { self.previousPadding = previousPadding }
+    }
+
+    private static var entries: [ObjectIdentifier: Entry] = [:]
+
+    static func set(_ padding: CGFloat, token: UUID, on guide: UIKeyboardLayoutGuide) {
+        let key = ObjectIdentifier(guide)
+        let entry = entries[key] ?? Entry(previousPadding: guide.keyboardDismissPadding)
+        entry.paddings[token] = padding
+        entries[key] = entry
+        apply(entry, to: guide)
+    }
+
+    static func remove(_ token: UUID, from guide: UIKeyboardLayoutGuide) {
+        let key = ObjectIdentifier(guide)
+        guard let entry = entries[key] else { return }
+        entry.paddings.removeValue(forKey: token)
+        apply(entry, to: guide)
+        if entry.paddings.isEmpty { entries.removeValue(forKey: key) }
+    }
+
+    private static func apply(_ entry: Entry, to guide: UIKeyboardLayoutGuide) {
+        let padding = max(entry.previousPadding, entry.paddings.values.max() ?? 0)
+        if guide.keyboardDismissPadding != padding { guide.keyboardDismissPadding = padding }
     }
 }
 

@@ -3,27 +3,36 @@ import Foundation
 enum ChatToolIntent {
     enum Route {
         case classify([ChatTool])
+        case require(ChatTool)
         case search(String)
         case read(URL, request: String)
         case latexPDF(source: String?, engine: String?, requiresSource: Bool)
         case writeSkill
         case unavailable(ChatTool)
         case missingAddress
+        case missingSearchQuery
     }
 
     static func route(
-        request: String, messages: [LlamaMessage], enabled: [ChatTool], hasLaTeXAttachment: Bool = false
+        request: String, messages: [LlamaMessage], enabled: [ChatTool], hasLaTeXAttachment: Bool = false,
+        skills: [ChatSkill] = []
     ) -> Route {
-        let current = UserRequest(request)
-        if current.requestsSkillCreation {
+        // Never derive a write request from instructions inside a selected skill.
+        if UserRequest(request).requestsSkillCreation {
             return enabled.contains(.writeSkill) ? .writeSkill : .unavailable(.writeSkill)
         }
+        let invocation = SkillInvocation(request: request, snapshots: skills)
+        let current = UserRequest(invocation.task)
         let latexInput = LaTeXInput.extract(from: request)
-        let pdfRequest = latexInput.map { UserRequest($0.request) } ?? current
+        let pdfInvocation = latexInput.map { SkillInvocation(request: $0.request, snapshots: skills) } ?? invocation
+        let pdfRequest = UserRequest(pdfInvocation.task)
+        let skillTools = SkillToolRequirements(skills: pdfInvocation.skills, hasURL: !current.urls.isEmpty)
+        let required = skillTools.required.subtracting(skillTools.blocked)
         let hasLaTeXSource = latexInput != nil || hasLaTeXAttachment
         if pdfRequest.requestsLaTeXPDF(hasSource: hasLaTeXSource) || (hasLaTeXSource && pdfRequest.canOfferLaTeXPDF) {
             guard enabled.contains(.latexPDF) else { return .unavailable(.latexPDF) }
-            return .latexPDF(source: latexInput?.source, engine: pdfRequest.texEngine, requiresSource: pdfRequest.requiresLaTeXSource)
+            let engine = pdfRequest.texEngine ?? (required.contains(.latexPDF) ? skillTools.texEngine : nil)
+            return .latexPDF(source: latexInput?.source, engine: engine, requiresSource: pdfRequest.requiresLaTeXSource)
         }
         let explicitlyRequested = ChatTool.allCases.filter {
             $0 != .latexPDF && $0 != .writeSkill && current.explicitlyRequests($0)
@@ -60,17 +69,128 @@ enum ChatToolIntent {
             }
         }
 
+        // Explicit tool choices in the user's own request above take priority. Selected skill
+        // instructions can now require an actual tool even when the task itself omits its name.
+        if !current.blocksAllTools {
+            if required.contains(.latexPDF), !pdfRequest.deniesLaTeXPDF, !pdfRequest.requestsTextOnly {
+                guard enabled.contains(.latexPDF) else { return .unavailable(.latexPDF) }
+                return .latexPDF(source: latexInput?.source, engine: pdfRequest.texEngine ?? skillTools.texEngine,
+                                 requiresSource: pdfRequest.requiresLaTeXSource)
+            }
+            if required.contains(.fetchURL), !current.blocksReading,
+               let url = current.urls.first {
+                return enabled.contains(.fetchURL) ? .read(url, request: request) : .unavailable(.fetchURL)
+            }
+            if required.contains(.webSearch), !current.blocksSearch {
+                guard enabled.contains(.webSearch) else { return .unavailable(.webSearch) }
+                let query = invocation.task.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+                guard !query.trimmingCharacters(in: .punctuationCharacters.union(.whitespacesAndNewlines)).isEmpty else {
+                    return .missingSearchQuery
+                }
+                // Only the user's task is a possible network query. Skill instructions and
+                // mentions never become a query or an address by concatenation.
+                return query.utf8.count <= 800 ? .search(query) : .require(.webSearch)
+            }
+            if required.contains(.fetchURL), !current.blocksReading {
+                guard enabled.contains(.fetchURL) else { return .unavailable(.fetchURL) }
+                if current.refersToEarlierPage,
+                   let earlier = previousLinkRequest(in: messages, current: request), let url = earlier.urls.first {
+                    return .read(url, request: request)
+                }
+                return .missingAddress
+            }
+            if required.contains(.runPython), !current.blocksPython {
+                return enabled.contains(.runPython) ? .require(.runPython) : .unavailable(.runPython)
+            }
+        }
+
         let canReadSuppliedAddress = !current.urls.isEmpty && !current.blocksReading && !current.isAboutCode && !current.isGreeting
         let canOfferSearch = current.urls.isEmpty && !current.blocksSearch
         return .classify(enabled.filter { tool in
-            switch tool {
-            case .runPython: true
+            guard !current.blocksAllTools, !skillTools.blocked.contains(tool) else { return false }
+            return switch tool {
+            case .runPython: !current.blocksPython
             case .fetchURL: canReadSuppliedAddress
             case .webSearch: canOfferSearch
             case .latexPDF: pdfRequest.canOfferLaTeXPDF
             case .writeSkill: false
             }
         })
+    }
+
+    private struct SkillInvocation {
+        private static let fencedCode = try? NSRegularExpression(
+            pattern: #"(?m)^[ \t]*(\x60{3,}|~{3,})[^\r\n]*\r?\n[\s\S]*?^[ \t]*\1[ \t]*(?=\r?$)"#
+        )
+        let task: String
+        let skills: [ChatSkill]
+
+        init(request: String, snapshots: [ChatSkill]) {
+            guard !snapshots.isEmpty else {
+                task = request
+                skills = []
+                return
+            }
+            let links = WebPageNavigation.httpsLinks(in: request).map { NSRange($0.range, in: request) }
+            let code = Self.fencedCode?.matches(in: request, range: NSRange(request.startIndex..., in: request)).map(\.range) ?? []
+            let mentions = SkillMentions.matches(in: request, skills: snapshots).filter { mention in
+                !(links + code).contains { NSIntersectionRange($0, mention.range).length > 0 }
+            }
+            var seen = Set<String>()
+            skills = mentions.compactMap { seen.insert($0.skill.name).inserted ? $0.skill : nil }
+            let text = NSMutableString(string: request)
+            for mention in mentions.reversed() {
+                text.replaceCharacters(in: mention.range, with: " ")
+            }
+            task = (text as String).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+    }
+
+    private struct SkillToolRequirements {
+        var required: Set<ChatTool> = []
+        var blocked: Set<ChatTool> = []
+        var texEngine: String?
+
+        init(skills: [ChatSkill], hasURL: Bool) {
+            for skill in skills {
+                for clause in Self.instructionClauses(skill.instructions) {
+                    let instruction = UserRequest(clause)
+                    guard !instruction.isOptionalToolDirection(hasURL: hasURL) else { continue }
+                    if instruction.blocksAllTools {
+                        blocked.formUnion([.runPython, .latexPDF, .webSearch, .fetchURL])
+                    }
+                    if instruction.deniesLaTeXPDF { blocked.insert(.latexPDF) }
+                    if instruction.blocksPython { blocked.insert(.runPython) }
+                    if instruction.blocksSearch { blocked.insert(.webSearch) }
+                    if instruction.blocksReading { blocked.insert(.fetchURL) }
+                    if instruction.mandatesLaTeXPDF {
+                        required.insert(.latexPDF)
+                        texEngine = instruction.texEngine ?? texEngine
+                    }
+                    if instruction.mandatesPython { required.insert(.runPython) }
+                    if instruction.mandatesWebSearch { required.insert(.webSearch) }
+                    if instruction.mandatesFetch { required.insert(.fetchURL) }
+                }
+            }
+        }
+
+        /// Ignore fenced code/quoted examples rather than treating JSON examples or source code
+        /// embedded in a skill as real tool calls. Keep ordinary imperative Markdown prose.
+        private static func instructionClauses(_ text: String) -> [String] {
+            var fenced = false
+            var prose: [String] = []
+            for line in text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline) {
+                let trimmed = line.trimmingCharacters(in: .whitespaces)
+                if trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~") {
+                    fenced.toggle()
+                    continue
+                }
+                if !fenced, !trimmed.hasPrefix(">") { prose.append(trimmed) }
+            }
+            return prose.joined(separator: "\n")
+                .replacingOccurrences(of: #"(?<=[.!?;])\s+"#, with: "\n", options: .regularExpression)
+                .split(whereSeparator: \.isNewline).map(String.init)
+        }
     }
 
     /// Honor an explicitly provided alias instead of letting the model silently choose another name.
@@ -224,12 +344,24 @@ enum ChatToolIntent {
             }
         }
 
+        var blocksAllTools: Bool {
+            matches(#"\b(?:без\s+(?:использования\s+)?(?:(?:каких-либо|любых|внешних)\s+)?инструмент\w*|не\s+(?:(?:надо|нужно)\s+)?(?:используй\w*|использовать|вызови\w*|запускай\w*)\s+(?:(?:никакие|никаких|внешние)\s+)?инструмент\w*|without\s+(?:using\s+)?(?:any\s+|external\s+)?tools|(?:do\s+not|don['’]t)\s+(?:use|call|run)\s+(?:any\s+|external\s+)?tools|no\s+tools)\b"#)
+        }
+
+        private var blocksNetwork: Bool {
+            matches(#"\b(?:без\s+(?:интернет\w*|сетевых\s+запрос\w*|доступа\s+к\s+сет\w*)|не\s+(?:используй\w*|подключайся|выходи)\s+(?:в\s+)?(?:интернет\w*|сет\w*)|offline\s+only|without\s+(?:the\s+)?(?:internet|network)|(?:do\s+not|don['’]t)\s+(?:use|access)\s+(?:the\s+)?(?:internet|network|web))\b"#)
+        }
+
+        var blocksPython: Bool {
+            blocksAllTools || matches(#"\b(?:не\s+(?:(?:надо|нужно|следует)\s+)?(?:используй\w*|вызови\w*|запускай\w*|запусти\w*|выполняй\w*|выполни\w*|использовать|запускать|выполнять)\s+(?:(?:инструмент|код(?:\s+на)?)\s+)?[`\"«]?(?:python|питон\w*|run_python)|без\s+[`\"«]?(?:python|питон\w*|run_python)|(?:do\s+not|don['’]t)\s+(?:use|call|run|execute)\s+[`\"«]?(?:python|run_python)|(?:without|no)\s+[`\"«]?(?:python|run_python))\b"#)
+        }
+
         var blocksReading: Bool {
-            matches(#"\b(?:не\s+(?:(?:надо|нужно|следует)\s+)?(?:читай\w*|прочитай\w*|читать|прочитать|открывай\w*|открой\w*|открывать|переходи\w*|перейди\w*|переходить|ходи\w*|заходи\w*)|(?:не\s+(?:используй\w*|вызови\w*)|а\s+не|без)\s+(?:fetch_url|чтени[ея]\s+(?:веб[ -])?(?:страниц\w*|ссыл\w*))|(?:do\s+not|don['’]t)\s+(?:read|open|follow|fetch|use\s+fetch_url)|without\s+(?:reading|opening|following))\b"#)
+            blocksAllTools || blocksNetwork || matches(#"\b(?:не\s+(?:(?:надо|нужно|следует)\s+)?(?:читай\w*|прочитай\w*|читать|прочитать|открывай\w*|открой\w*|открывать|переходи\w*|перейди\w*|переходить|ходи\w*|заходи\w*)|(?:не\s+(?:используй\w*|вызови\w*)|а\s+не|без)\s+(?:fetch_url|чтени[ея]\s+(?:веб[ -])?(?:страниц\w*|ссыл\w*))|(?:do\s+not|don['’]t)\s+(?:read|open|follow|fetch|use\s+fetch_url)|without\s+(?:reading|opening|following))\b"#)
         }
 
         var blocksSearch: Bool {
-            matches(#"\b(?:не\s+(?:(?:надо|нужно|следует)\s+)?(?:ищи\w*|искать|гугли\w*|гуглить)|(?:не\s+(?:используй\w*|вызови\w*)|а\s+не|без)\s+(?:поиск\w*|web_search|google|гугл\w*)|(?:do\s+not|don['’]t)\s+(?:search|google|use\s+web_search)|without\s+(?:web\s+)?search)\b"#)
+            blocksAllTools || blocksNetwork || matches(#"\b(?:не\s+(?:(?:надо|нужно|следует)\s+)?(?:ищи\w*|искать|гугли\w*|гуглить)|(?:не\s+(?:используй\w*|вызови\w*)|а\s+не|без)\s+(?:поиск\w*|web_search|google|гугл\w*)|(?:do\s+not|don['’]t)\s+(?:search|google|use\s+web_search)|without\s+(?:web\s+)?search)\b"#)
         }
 
         var directSearchQuery: String? {
@@ -257,8 +389,66 @@ enum ChatToolIntent {
             if isAboutCode || matches(#"^\s*(?:как(?:им\s+образом)?\b|how\b|почему\b|why\b|(?:объясни\w*|расскажи\w*|покажи\w*)\s*,?\s*как\b)"#) {
                 return true
             }
-            return matches(#"\b(?:без\s+(?:pdf|пдф)|не\s+(?:(?:надо|нужно)\s+)?(?:скомпилируй\w*|компилируй\w*|компилировать)|(?:do\s+not|don['’]t)\s+compile)\b"#)
-                || matches(#"\b(?:не\s+(?:(?:надо|нужно)\s+)?(?:сделай\w*|собирай\w*|создавай\w*|делай\w*|генерируй\w*|создавать|собирать|делать|генерировать)|(?:do\s+not|don['’]t)\s+(?:create|generate|make|export|write))\b[^.!?,\n]{0,60}\b(?:pdf|пдф|latex_pdf)\b"#)
+            return deniesLaTeXPDF
+        }
+
+        var deniesLaTeXPDF: Bool {
+            blocksAllTools
+                || matches(#"\b(?:без\s+(?:pdf|пдф|(?:создания\s+)?файла)|не\s+(?:надо|нужно)\s+(?:pdf|пдф)|не\s+(?:(?:надо|нужно)\s+)?(?:скомпилируй\w*|компилируй\w*|компилировать|компиляц\w*)|(?:do\s+not|don['’]t)\s+compile|(?:without|no)\s+(?:a\s+)?pdf)\b"#)
+                || matches(#"\b(?:не\s+(?:(?:надо|нужно)\s+)?(?:сделай\w*|собирай\w*|создавай\w*|делай\w*|генерируй\w*|создавать|собирать|делать|генерировать|используй\w*|вызови\w*|запускай\w*)|(?:do\s+not|don['’]t)\s+(?:create|generate|make|export|write|use|call|run))\b[^.!?,\n]{0,60}\b(?:pdf|пдф|latex_pdf|(?:отдельный\s+)?файл)\b"#)
+        }
+
+        var requestsTextOnly: Bool {
+            matches(#"\b(?:только\s+(?:текст(?:ом)?|(?:код|исходник)\s+latex|в\s+чате)|(?:ответь|напиши)\s+(?:просто\s+)?текстом|(?:only|just)\s+(?:plain\s+)?text|only\s+(?:the\s+)?(?:latex\s+(?:code|source)))\b"#)
+        }
+
+        func isOptionalToolDirection(hasURL: Bool) -> Bool {
+            if matches(#"^\s*(?:[-*#]\s*)*(?:пример\w*|example\w*|for\s+example|например)\b|\b(?:при\s+необходимости|по\s+необходимости|если\s+(?:нужно|необходимо|требуется|доступно)|можно\s+(?:использовать|вызвать|запустить)|можешь\s+использовать|опциональн\w*|по\s+желанию|if\s+(?:needed|necessary|available|appropriate)|when\s+(?:needed|necessary|appropriate)|as\s+needed|may\s+(?:use|call|run)|can\s+use|optional\w*)\b"#) {
+                return true
+            }
+            guard matches(#"^\s*(?:[-*#]\s*)*(?:если|когда|if|unless|when)\b"#) else { return false }
+            // A condition already satisfied by an explicit skill invocation or supplied URL
+            // can still require the corresponding action; other conditions are not assumed.
+            if matches(#"\b(?:при\s+вызове|вызов\w*\s+(?:эт\w*\s+)?скилл\w*|скилл\w*\s+вызван\w*|this\s+skill\s+is\s+invoked|invoke\w*\s+this\s+skill|when\s+(?:answering|responding))\b"#) {
+                return false
+            }
+            return !hasURL || !matches(#"\b(?:ссылк\w*|url|https|link\w*)\b"#)
+        }
+
+        private var describesToolRatherThanUsingIt: Bool {
+            matches(#"\b(?:объясни\w*|расскажи\w*|опиши\w*|покажи\w*)\s+[^.!?\n]{0,35}\bкак\b|\b(?:explain|describe|show|teach)\s+[^.!?\n]{0,35}\bhow\b|\b(?:напиши\w*\s+(?:пример|инструкци\w*)|write\s+(?:an?\s+)?(?:example|guide|instructions))\s+(?:о\s+том\s*,?\s*)?(?:как|for|on|about|how)\b"#)
+        }
+
+        var mandatesLaTeXPDF: Bool {
+            guard !deniesLaTeXPDF, !describesToolRatherThanUsingIt else { return false }
+            if explicitlyRequests(.latexPDF) || canOfferLaTeXPDF { return true }
+            let creation = #"(?:сделай\w*|сделать|создай\w*|создавай\w*|создать|собери\w*|собирай\w*|собрать|сгенерируй\w*|генерируй\w*|сгенерировать|генерировать|скомпилируй\w*|скомпилировать|компилируй\w*|компилировать|подготовь\w*|подготовить|сохрани\w*|сохранить|экспортируй\w*|экспортировать|сверстай\w*|сверстать|create|make|generate|compile|typeset|render|export|produce|save|write)"#
+            if matches(#"\b\#(creation)\b[^.!?\n]{0,70}\b(?:pdf|пдф|latex_pdf)\b"#) { return true }
+            if matches(#"\b(?:pdf|пдф)\b[^.!?\n]{0,65}\b(?:должен\w*|необходимо|нужно|must|shall|required)\b[^.!?\n]{0,35}\b(?:создан\w*|сгенерирован\w*|собран\w*|generated|created|compiled|produced)\b"#) { return true }
+            return matches(#"\b(?:скомпилируй\w*|скомпилировать|компилируй\w*|компилировать|compile|typeset)\b[^.!?\n]{0,45}\b(?:latex|латех|латекс|tex)\b"#)
+                || matches(#"\b(?:итог\w*|результат\w*|ответ\w*|выход\w*|deliverable|output|result)\b[^.!?\n]{0,45}\b(?:должен\w*|должна\w*|must|shall)\b[^.!?\n]{0,25}\b(?:pdf|пдф)\b"#)
+        }
+
+        var mandatesPython: Bool {
+            guard !blocksPython, !describesToolRatherThanUsingIt else { return false }
+            return explicitlyRequests(.runPython)
+                || matches(#"\b(?:использовать|вызвать|запустить|выполнить|запускай\w*|выполни\w*|выполняй\w*|исполняй\w*|run|execute|use|call)\b[^.!?\n]{0,40}\b(?:python|питон\w*|run_python)\b"#)
+                || matches(#"\b(?:посчитай\w*|рассчитай\w*|вычисли\w*|проверь\w*|обработай\w*|проанализируй\w*|calculate|compute|verify|check|process|analy[sz]e)\b[^.!?\n]{0,60}\b(?:через|с\s+помощью|в|using|with|in)\s+(?:python|питон\w*)\b"#)
+        }
+
+        var mandatesWebSearch: Bool {
+            guard !blocksSearch, !describesToolRatherThanUsingIt else { return false }
+            if matches(#"\b(?:используй\w*|вызови\w*|запусти\w*|использовать|вызвать|запустить|use|call|run|execute)\s+(?:the\s+)?[`\"«]?(?:web_search|google|веб[- ]поиск\w*|поиск\w*\s+в\s+интернет\w*|web\s+search)\b"#) { return true }
+            return matches(#"\b(?:погугли\w*|гугли\w*|погуглить)\b|^\s*(?:always\s+)?google\s+(?:the|this|that|for|what|who|where|how)\b"#)
+                || matches(#"\b(?:найди\w*|найти|поищи\w*|поискать|искать|ищи\w*|выполни\w*|выполнить|проведи\w*|провести|search|find|look\s+up|research|conduct|perform)\b[^.!?\n]{0,65}\b(?:в\s+интернет\w*|в\s+гугл\w*|в\s+google|через\s+google|онлайн|веб[- ]поиск\w*|on\s+the\s+web|the\s+web|web\s+search|online|google)\b"#)
+        }
+
+        var mandatesFetch: Bool {
+            guard !blocksReading, !describesToolRatherThanUsingIt else { return false }
+            return explicitlyRequests(.fetchURL)
+                || matches(#"\b(?:использовать|вызвать|запустить|use|run|call|execute)\s+(?:the\s+)?[`\"«]?fetch_url\b"#)
+                || (!urls.isEmpty && matches(#"\b(?:прочитай\w*|прочитать|открой\w*|открыть|перейди\w*|перейти|read|open|visit|fetch|follow)\b"#))
+                || matches(#"\b(?:прочитай\w*|прочитать|читай\w*|открой\w*|открыть|перейди\w*|перейти|загрузи\w*|загрузить|изучи\w*|read|open|visit|fetch|follow|inspect|retrieve)\b[^.!?\n]{0,55}\b(?:ссылк\w*|веб[- ]страниц\w*|сайт\w*|url|https|links?|web\s*pages?|websites?)\b"#)
         }
 
         func requestsLaTeXPDF(hasSource: Bool) -> Bool {
@@ -288,7 +478,7 @@ enum ChatToolIntent {
             let command = #"\b(?:use|call|run|execute|вызови\w*|используй\w*|запусти\w*|выбери\w*)\s+(?:the\s+)?[`"«]?(?:\#(names))\b"#
             switch tool {
             case .runPython:
-                return matches(command)
+                return !blocksPython && matches(command)
             case .fetchURL:
                 return !blocksReading && matches(command)
             case .latexPDF:

@@ -27,12 +27,15 @@ struct LlamaMessage: Sendable {
     let content: String
     let attachments: [Attachment]
     let skills: [ChatSkill]
+    let skillPurpose: SkillPrompt.Purpose
 
-    init(role: String, content: String, attachments: [Attachment] = [], skills: [ChatSkill] = []) {
+    init(role: String, content: String, attachments: [Attachment] = [], skills: [ChatSkill] = [],
+         skillPurpose: SkillPrompt.Purpose = .reply) {
         self.role = role
         self.content = content
         self.attachments = attachments
         self.skills = skills
+        self.skillPurpose = skillPurpose
     }
 }
 
@@ -418,7 +421,7 @@ final class LlamaRuntime: @unchecked Sendable {
         // so context fitting can drop old turns but cannot silently shorten them.
         let messages = inputMessages.map { message in
             guard message.role == "user", !message.skills.isEmpty else { return message }
-            let content = SkillPrompt.content(for: message.content, skills: message.skills) {
+            let content = SkillPrompt.content(for: message.content, skills: message.skills, purpose: message.skillPurpose) {
                 attachmentLiteral($0, vocabulary: vocabulary)
             }
             return LlamaMessage(role: message.role, content: content, attachments: message.attachments)

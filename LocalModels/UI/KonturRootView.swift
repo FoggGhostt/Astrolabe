@@ -539,7 +539,10 @@ struct KonturRootView: View {
         guard canSendDraft else { return }
         let selected = selectedModel
         if !trimmedDraft.isEmpty, selected == nil,
-           !ChatToolRunner.canRunLaTeXWithoutModel(request: trimmedDraft, attachments: attachmentDraft.attachments) {
+           !ChatToolRunner.canRunLaTeXWithoutModel(
+               request: trimmedDraft, attachments: attachmentDraft.attachments,
+               skills: SkillMentions.resolve(in: trimmedDraft, skills: skillLibrary.skills)
+           ) {
             present(.models)
             return
         }

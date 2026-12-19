@@ -22,10 +22,10 @@ struct ChatToolActivity: Codable, Equatable {
 
 @MainActor
 enum ChatToolRunner {
-    static func canRunLaTeXWithoutModel(request: String, attachments: [ChatAttachment]) -> Bool {
+    static func canRunLaTeXWithoutModel(request: String, attachments: [ChatAttachment], skills: [ChatSkill] = []) -> Bool {
         let hasAttachment = !laTeXFiles(in: attachments).isEmpty
         let route = ChatToolIntent.route(
-            request: request, messages: [], enabled: [.latexPDF], hasLaTeXAttachment: hasAttachment
+            request: request, messages: [], enabled: [.latexPDF], hasLaTeXAttachment: hasAttachment, skills: skills
         )
         guard case .latexPDF(let source, _, let requiresSource) = route else { return false }
         return source != nil || hasAttachment || requiresSource
@@ -37,6 +37,7 @@ enum ChatToolRunner {
         request: String,
         attachments: [ChatAttachment],
         currentAttachments: [ChatAttachment]? = nil,
+        selectedSkills: [ChatSkill] = [],
         update: (ChatToolActivity) -> Void
     ) async throws -> [LlamaMessage]? {
         let preferences = ChatToolPreferences.shared
@@ -45,10 +46,11 @@ enum ChatToolRunner {
         let pdfAttachments = currentAttachments ?? attachments
         let call: Call
         let taskRequest: String
-        switch ChatToolIntent.route(
+        let route = ChatToolIntent.route(
             request: request, messages: messages, enabled: preferences.enabledTools,
-            hasLaTeXAttachment: !laTeXFiles(in: pdfAttachments).isEmpty
-        ) {
+            hasLaTeXAttachment: !laTeXFiles(in: pdfAttachments).isEmpty, skills: selectedSkills
+        )
+        switch route {
         case .writeSkill:
             try await writeSkill(modelURL: modelURL, request: request, messages: messages, update: update)
             return nil
@@ -67,25 +69,68 @@ enum ChatToolRunner {
         case .missingAddress:
             update(ChatToolActivity(tool: .fetchURL, status: .failed, error: "Пришли HTTPS-ссылку на страницу."))
             return nil
-        case .classify(let tools):
-            guard !tools.isEmpty, let modelURL else { return messages }
+        case .missingSearchQuery:
+            update(ChatToolActivity(tool: .webSearch, status: .failed, error: "Напиши, что искать в интернете."))
+            return nil
+        case .classify, .require:
+            let tools: [ChatTool]
+            let requiredTool: ChatTool?
+            switch route {
+            case .classify(let candidates):
+                tools = candidates
+                requiredTool = nil
+            case .require(let tool):
+                tools = [tool]
+                requiredTool = tool
+            default:
+                return messages
+            }
+            guard !tools.isEmpty, let modelURL else {
+                if let requiredTool {
+                    update(ChatToolActivity(tool: requiredTool, status: .failed, error: "Выбери модель для подготовки вызова инструмента."))
+                    return nil
+                }
+                return messages
+            }
+            if let requiredTool { update(ChatToolActivity(tool: requiredTool, status: .running)) }
             let prompt = selectionPrompt(
                 tools: tools, preferences: preferences,
                 request: request, attachments: attachments, pdfAttachments: pdfAttachments,
-                skills: messages.last?.skills ?? []
+                skills: requiredTool == .webSearch ? [] : selectedSkills, requiredTool: requiredTool
             )
             let response: String
             do {
                 response = try await LlamaRuntime.shared.generateToolRequest(
-                    modelURL: modelURL, message: prompt, grammar: grammar(for: tools)
+                    modelURL: modelURL, message: prompt, grammar: grammar(for: tools, allowNone: requiredTool == nil)
                 )
             } catch LlamaError.promptTooLong {
+                if let requiredTool {
+                    update(ChatToolActivity(tool: requiredTool, status: .failed, error: "Вызов инструмента не поместился в контекст модели."))
+                    return nil
+                }
                 return withResult("Выбор инструмента не поместился в контекст.", messages: messages)
+            } catch {
+                try Task.checkCancellation()
+                if let requiredTool {
+                    update(ChatToolActivity(tool: requiredTool, status: .failed, error: error.localizedDescription))
+                    return nil
+                }
+                throw error
             }
             guard let selected = try? JSONDecoder().decode(Call.self, from: Data(response.utf8)) else {
+                if let requiredTool {
+                    update(ChatToolActivity(tool: requiredTool, status: .failed, error: "Модель не завершила запрос к инструменту."))
+                    return nil
+                }
                 return withResult("Модель не завершила запрос к инструменту.", messages: messages)
             }
-            guard let selectedTool = selected.tool, tools.contains(selectedTool) else { return messages }
+            guard let selectedTool = selected.tool, tools.contains(selectedTool) else {
+                if let requiredTool {
+                    update(ChatToolActivity(tool: requiredTool, status: .failed, error: "Модель не подготовила вызов требуемого инструмента."))
+                    return nil
+                }
+                return messages
+            }
             if case .fetch(let suggested) = selected {
                 guard let url = WebPageNavigation.startingAddress(suggested: suggested, request: request) else {
                     return messages
@@ -169,7 +214,7 @@ enum ChatToolRunner {
             \(turn.content)
             """
             return Array(messages.dropLast()) + [LlamaMessage(
-                role: turn.role, content: content, attachments: turn.attachments, skills: turn.skills
+                role: turn.role, content: content, attachments: turn.attachments, skills: turn.skills, skillPurpose: .tool
             )]
         }
     }
@@ -241,7 +286,7 @@ enum ChatToolRunner {
                 request: request, requestedName: explicitName, customDescription: customDescription
             ),
             attachments: attachments,
-            skills: latest?.skills ?? []
+            skills: latest?.skills ?? [], skillPurpose: .tool
         )
     }
 
@@ -262,7 +307,7 @@ enum ChatToolRunner {
         request: String,
         attachments: [ChatAttachment],
         pdfAttachments: [ChatAttachment],
-        skills: [ChatSkill]
+        skills: [ChatSkill], requiredTool: ChatTool?
     ) -> LlamaMessage {
         let definitions = tools.map { tool in
             "\(tool.rawValue)\n\(preferences.description(for: tool))\nФормат: \(tool.requestExample)"
@@ -281,18 +326,24 @@ enum ChatToolRunner {
             }
         }
         context.append(.init(name: "Последний запрос пользователя", text: excerpt(request, limit: 4000)))
+        let selectionRule = requiredTool.map {
+            "Пользователь явно выбрал скилл, требующий инструмент \($0.rawValue). Подготовь его реальный вызов."
+        } ?? """
+            Для пересказа приложенного документа без явной просьбы запустить код выбери {"tool":"none"}.
+            Если инструмент не нужен, верни {"tool":"none"}. Обычный ответ будет сгенерирован отдельно.
+            """
         return LlamaMessage(
             role: "user",
             content: """
             Выбери один инструмент для последнего запроса пользователя. Верни только JSON указанного формата.
             Используй инструмент, когда пользователь явно просит об этом или когда ответ требует вычислений, чтения ссылки или свежих данных.
-            Для пересказа приложенного документа без явной просьбы запустить код выбери {"tool":"none"}. Python подходит для вычислений, поиска по всему тексту и другой обработки данных из файла.
-            Если инструмент не нужен, верни {"tool":"none"}. Обычный ответ будет сгенерирован отдельно.
+            Python подходит для вычислений, поиска по всему тексту и другой обработки данных из файла.
+            \(selectionRule)
             Доступны только перечисленные ниже инструменты. Для сетевого инструмента передай только нужный поисковый запрос или ссылку из текущей задачи.
 
             \(definitions)
             """,
-            attachments: context, skills: skills
+            attachments: context, skills: skills, skillPurpose: .tool
         )
     }
 
@@ -699,7 +750,7 @@ enum ChatToolRunner {
             User request:
             \#(excerpt(requestText, limit: compact ? 600 : 1600))
             """#,
-            attachments: attachments, skills: messages.last?.skills ?? [])
+            attachments: attachments, skills: messages.last?.skills ?? [], skillPurpose: .tool)
         return try await laTeXResponse(modelURL: modelURL, messages: [prompt])
     }
 
@@ -738,7 +789,7 @@ enum ChatToolRunner {
             \#(userRequest)
             \#(feedback)
             """#,
-            attachments: last?.attachments ?? [], skills: last?.skills ?? [])
+            attachments: last?.attachments ?? [], skills: last?.skills ?? [], skillPurpose: .tool)
         return try await laTeXResponse(modelURL: modelURL, messages: compact ? [prompt] : Array(messages.dropLast()) + [prompt])
     }
 
@@ -789,7 +840,7 @@ enum ChatToolRunner {
             [LlamaMessage.Attachment(name: $0.rawValue, text: text, isToolResult: true, usesFullContext: $0 == .fetchURL)]
         } ?? []
         let enriched = LlamaMessage(
-            role: request.role, content: content, attachments: request.attachments + results, skills: request.skills
+            role: request.role, content: content, attachments: request.attachments + results, skills: request.skills, skillPurpose: .tool
         )
         return Array(messages.dropLast()) + [enriched]
     }

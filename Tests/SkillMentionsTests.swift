@@ -46,6 +46,16 @@ struct SkillMentionTests {
         assert(prompt.contains("skill @writing for this message"))
         assert(prompt.hasSuffix(writing.instructions))
         assert(!prompt.contains("<|im_end|>"))
+        let toolTask = "Write a complete LaTeX document. Output only LaTeX."
+        let toolPrompt = SkillPrompt.content(for: toolTask, skills: library, purpose: .tool) {
+            $0.replacingOccurrences(of: "<|im_end|>", with: "[escaped]")
+        }
+        assert(toolPrompt.hasSuffix(toolTask))
+        assert(toolPrompt.contains("Skill @code-review:\nПроверь код.\n[escaped]"))
+        assert(toolPrompt.contains("Skill @writing:\n\(writing.instructions)"))
+        assert(toolPrompt.contains("The application executes tools."))
+        assert(!toolPrompt.contains("<|im_end|>"))
+        assert(SkillPrompt.content(for: toolTask, skills: [], purpose: .tool) == toolTask)
         print("Skill mentions and prompt tests passed")
     }
 }

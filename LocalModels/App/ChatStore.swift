@@ -97,7 +97,8 @@ final class ChatStore: ObservableObject {
     @discardableResult
     func send(_ text: String, attachments: [ChatAttachment] = [], using model: InstalledModel?) -> Bool {
         let prompt = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let directLaTeX = ChatToolRunner.canRunLaTeXWithoutModel(request: prompt, attachments: attachments)
+        let selectedSkills = SkillMentions.resolve(in: prompt, skills: SkillLibrary.shared.skills)
+        let directLaTeX = ChatToolRunner.canRunLaTeXWithoutModel(request: prompt, attachments: attachments, skills: selectedSkills)
         guard !isGenerating, !prompt.isEmpty || !attachments.isEmpty,
               prompt.isEmpty || model != nil || directLaTeX else { return false }
 
@@ -118,7 +119,6 @@ final class ChatStore: ObservableObject {
         }
 
         errorMessage = nil
-        let selectedSkills = SkillMentions.resolve(in: prompt, skills: SkillLibrary.shared.skills)
         let message = ChatMessage(.user, text: prompt, attachments: attachments, skills: selectedSkills)
         messages.append(message)
         guard saveCurrent() else {
@@ -138,7 +138,7 @@ final class ChatStore: ObservableObject {
             do {
                 let replyInput = try await ChatToolRunner.prepareReply(
                     modelURL: modelURL, messages: input, request: prompt, attachments: toolAttachments,
-                    currentAttachments: attachments
+                    currentAttachments: attachments, selectedSkills: selectedSkills
                 ) { activity in
                     if generationID == reply.id, let last = messages.indices.last, messages[last].id == reply.id {
                         messages[last].toolActivity = activity

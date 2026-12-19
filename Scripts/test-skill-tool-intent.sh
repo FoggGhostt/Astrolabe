@@ -8,6 +8,7 @@ trap 'rm -f "$test_binary"' EXIT
 xcrun swiftc -o "$test_binary" \
   "$repo_root/Tests/SkillToolIntentTests.swift" \
   "$repo_root/LocalModels/App/SkillLibrary.swift" \
+  "$repo_root/LocalModels/App/SkillMentions.swift" \
   "$repo_root/LocalModels/Tools/ChatToolIntent.swift" \
   "$repo_root/LocalModels/Tools/ChatToolPreferences.swift" \
   "$repo_root/LocalModels/Tools/SkillWriteRequest.swift" \
