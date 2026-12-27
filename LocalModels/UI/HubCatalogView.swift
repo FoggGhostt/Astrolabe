@@ -47,6 +47,11 @@ struct HubCatalogView: View {
                             }
                         }
                         .modifier(KonturPanel())
+                        Text("Размер модуля для фото указан отдельно. Его можно скачать позже в разделе «Модели».")
+                            .font(.footnote)
+                            .foregroundStyle(KonturTheme.muted)
+                            .padding(.horizontal, 9)
+                            .padding(.top, 8)
                     case .failure(let message):
                         loadFailure(message) { retryNumber += 1 }
                             .frame(minHeight: 240)
@@ -107,11 +112,11 @@ private struct HubRepositoryCatalogRow: View {
     private enum MinimumSize {
         case pending
         case noFiles
-        case file(HubFile)
+        case file(HubFile, photoBytes: Int64?)
         case unavailable
 
         var file: HubFile? {
-            if case let .file(file) = self { return file }
+            if case let .file(file, _) = self { return file }
             return nil
         }
 
@@ -139,17 +144,7 @@ private struct HubRepositoryCatalogRow: View {
                         Text(repository.author)
                             .font(.caption)
                             .foregroundStyle(KonturTheme.muted)
-                        ViewThatFits(in: .horizontal) {
-                            HStack(spacing: 6) {
-                                repositoryCounters
-                                toolBadge
-                            }
-                            .fixedSize(horizontal: true, vertical: false)
-                            VStack(alignment: .leading, spacing: 6) {
-                                repositoryCounters
-                                toolBadge
-                            }
-                        }
+                        repositoryCounters
                         if case .noFiles = minimum {
                             KonturBadge(text: "Нет GGUF в одном файле", icon: "doc")
                         } else {
@@ -158,10 +153,11 @@ private struct HubRepositoryCatalogRow: View {
                                 metadata: metadata,
                                 device: device,
                                 isRepository: true,
-                                visibility: visibleBadges,
+                                visibility: visibleBadges.intersection([.disk, .ram]),
                                 metadataLoading: minimum.isPending || (request != nil && metadataResult?.source != request)
                             )
                         }
+                        capabilityBadges
                     }
                     Spacer(minLength: 0)
                     Image(systemName: "chevron.right")
@@ -178,9 +174,14 @@ private struct HubRepositoryCatalogRow: View {
             minimum = .pending
             guard repository.supportsTextGeneration != false else { return }
             do {
-                let file = try await client.files(in: repository).min { $0.size < $1.size }
+                let files = try await client.files(in: repository)
                 try Task.checkCancellation()
-                minimum = file.map(MinimumSize.file) ?? .noFiles
+                if let file = files.min(by: { $0.size < $1.size }) {
+                    let photoBytes = files.compactMap { $0.photoModules.first?.size }.min()
+                    minimum = .file(file, photoBytes: photoBytes)
+                } else {
+                    minimum = .noFiles
+                }
             } catch {
                 // Open the repository to retry the request and see any network error.
                 if !Task.isCancelled { minimum = .unavailable }
@@ -196,10 +197,30 @@ private struct HubRepositoryCatalogRow: View {
         }
     }
 
+    private var capabilityBadges: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 6) { capabilities }
+                .fixedSize(horizontal: true, vertical: false)
+            VStack(alignment: .leading, spacing: 4) { capabilities }
+        }
+    }
+
     @ViewBuilder
-    private var toolBadge: some View {
+    private var capabilities: some View {
         if visibleBadges.contains(.tools) {
             ModelToolSupportBadge(support: repository.toolSupport)
+        }
+        if case let .file(_, photoBytes) = minimum {
+            if let photoBytes {
+                PhotoBadge(text: "Фото · +\(KonturTheme.sizeLabel(photoBytes))")
+            } else {
+                Text("Только текст")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(KonturTheme.muted)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(KonturTheme.raised, in: RoundedRectangle(cornerRadius: 6))
+            }
         }
     }
 
@@ -210,6 +231,20 @@ private struct HubRepositoryCatalogRow: View {
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Отметок нравится \(repository.likes), скачиваний \(repository.downloads)")
+    }
+}
+
+private struct PhotoBadge: View {
+    let text: String
+
+    var body: some View {
+        Label(text, systemImage: "photo.on.rectangle")
+            .font(.caption2.weight(.semibold))
+            .monospacedDigit()
+            .foregroundStyle(KonturTheme.accent)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(KonturTheme.accent.opacity(0.10), in: RoundedRectangle(cornerRadius: 6))
     }
 }
 
@@ -232,8 +267,13 @@ private struct HubRepositoryView: View {
                         Text(repository.author)
                             .font(.subheadline)
                             .foregroundStyle(KonturTheme.muted)
-                        if visibleBadges.contains(.tools) {
-                            ModelToolSupportBadge(support: repository.toolSupport)
+                        HStack(spacing: 6) {
+                            if visibleBadges.contains(.tools) {
+                                ModelToolSupportBadge(support: repository.toolSupport)
+                            }
+                            if case .results(let files) = phase, files.contains(where: { !$0.photoModules.isEmpty }) {
+                                PhotoBadge(text: "Изображения")
+                            }
                         }
                     }
                     switch phase {
@@ -244,7 +284,9 @@ private struct HubRepositoryView: View {
                         modelUnavailable
                             .frame(minHeight: 220)
                     case .results(let files):
-                        fileList(filteredFiles(files))
+                        let filtered = filteredFiles(files)
+                        fileList(filtered)
+                        photoModules(for: filtered)
                     case .failure(let message):
                         loadFailure(message) { retryNumber += 1 }
                             .frame(minHeight: 200)
@@ -318,6 +360,38 @@ private struct HubRepositoryView: View {
         guard !terms.isEmpty else { return files }
         return files.filter { file in
             terms.allSatisfy { file.name.localizedStandardContains($0) }
+        }
+    }
+
+    @ViewBuilder
+    private func photoModules(for files: [HubFile]) -> some View {
+        let modules = Array(Set(files.flatMap(\.photoModules))).sorted { $0.size < $1.size }
+        if !modules.isEmpty {
+            VStack(alignment: .leading, spacing: 9) {
+                Text("Модуль для изображений")
+                    .font(.headline)
+                    .accessibilityAddTraits(.isHeader)
+                    .padding(.horizontal, 3)
+                VStack(alignment: .leading, spacing: 10) {
+                    ForEach(modules) { module in
+                        Label {
+                            Text("\(module.name) · \(KonturTheme.sizeLabel(module.size))")
+                                .font(.subheadline.weight(.semibold))
+                                .fixedSize(horizontal: false, vertical: true)
+                        } icon: {
+                            Image(systemName: "photo.on.rectangle")
+                                .foregroundStyle(KonturTheme.accent)
+                        }
+                    }
+                    Text("Сначала скачайте модель. Затем включите работу с фото в разделе «Модели».")
+                        .font(.footnote)
+                        .foregroundStyle(KonturTheme.muted)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(14)
+                .modifier(KonturPanel())
+            }
+            .padding(.top, 10)
         }
     }
 

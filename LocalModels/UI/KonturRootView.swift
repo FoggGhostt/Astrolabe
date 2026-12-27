@@ -63,6 +63,26 @@ struct KonturRootView: View {
         library.installed.first { $0.id == selectedModelID } ?? library.installed.first
     }
 
+    private var hasPhotoDraft: Bool {
+        attachmentDraft.attachments.contains { $0.kind == .image }
+    }
+
+    private var draftPhotoStatus: ChatPhotoStatus? {
+        guard hasPhotoDraft, let selectedModel else { return nil }
+        return photoStatus(for: selectedModel)
+    }
+
+    private func photoStatus(for model: InstalledModel) -> ChatPhotoStatus {
+        if model.projectorURL != nil { return .enabled }
+        if model.photoModule != nil { return .disabled }
+        if library.photoDownloads[model.id] != nil { return .downloading }
+        if library.photoErrors[model.id] != nil { return .unavailable }
+        guard let modules = model.photoModules else {
+            return library.photoChecks.contains(model.id) ? .checking : .unknown
+        }
+        return modules.isEmpty ? .textOnly : .download
+    }
+
     var body: some View {
         NavigationStack {
             chatScreen
@@ -138,6 +158,10 @@ struct KonturRootView: View {
         .background(KonturTheme.background.ignoresSafeArea())
         .modifier(ChatAttachmentPicker(source: $attachmentSource, draft: attachmentDraft))
         .quickLookPreview($attachmentPreview)
+        .task(id: hasPhotoDraft ? selectedModel?.id : nil) {
+            guard hasPhotoDraft, let selectedModel, selectedModel.photoModules == nil else { return }
+            await library.loadPhotoModules(for: selectedModel)
+        }
         .onChange(of: composerMention) { _, token in
             if dismissedMention != token { dismissedMention = nil }
         }
@@ -231,8 +255,9 @@ struct KonturRootView: View {
         .accessibilityIdentifier("modelPicker")
         .popover(isPresented: $modelPickerOpen, arrowEdge: .top) {
             ModelSelectionPopover(
-                models: library.installed,
+                library: library,
                 selectedID: selectedModel?.id,
+                photoStatus: photoStatus,
                 onSelect: { model in
                     selectedModelID = model.id
                     modelPickerOpen = false
@@ -327,7 +352,10 @@ struct KonturRootView: View {
                 Spacer(minLength: 48)
                 VStack(alignment: .trailing, spacing: 6) {
                     ForEach(message.attachments) { attachment in
-                        ChatAttachmentTile(attachment: attachment, onPreview: { preview(attachment) })
+                        ChatAttachmentTile(
+                            attachment: attachment, onPreview: { preview(attachment) },
+                            photoStatus: message.usedPhotoAnalysis == true ? .enabled : .textOnly
+                        )
                     }
                     if !message.text.isEmpty {
                         Text(highlightedUserText(message))
@@ -390,6 +418,10 @@ struct KonturRootView: View {
                     onDismiss: { dismissedMention = token }
                 )
             }
+            if let status = draftPhotoStatus, let selectedModel {
+                photoNotice(status, model: selectedModel)
+                    .padding(.bottom, 10)
+            }
             composerPanel.layoutPriority(1)
         }
         .frame(maxWidth: 720)
@@ -397,6 +429,68 @@ struct KonturRootView: View {
         .padding(.horizontal, 18)
         .padding(.vertical, 8)
         .background(KonturTheme.background)
+    }
+
+    @ViewBuilder
+    private func photoNotice(_ status: ChatPhotoStatus, model: InstalledModel) -> some View {
+        switch status {
+        case .enabled:
+            Text("Анализ фото на устройстве")
+                .font(.footnote)
+                .foregroundStyle(KonturTheme.muted)
+                .padding(.horizontal, 9)
+        case .disabled:
+            VStack(alignment: .leading, spacing: 8) {
+                Label {
+                    Text("Фото выключены для этой модели")
+                } icon: {
+                    Image(systemName: "photo.on.rectangle")
+                        .foregroundStyle(KonturTheme.accent)
+                }
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(KonturTheme.text)
+                Text("Включите модуль, чтобы модель увидела фото.")
+                    .font(.footnote)
+                    .foregroundStyle(KonturTheme.muted)
+                Button("Включить изображения") {
+                    library.setPhotosEnabled(true, for: model)
+                }
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(KonturTheme.accent)
+                .frame(minHeight: 44)
+                .accessibilityIdentifier("enableChatPhotos")
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .modifier(KonturPanel(cornerRadius: 18))
+        case .download, .downloading, .unknown, .unavailable:
+            Button {
+                present(.models)
+            } label: {
+                Label(
+                    status == .download ? "Скачать модуль для фото" : "Проверить модуль в «Моделях»",
+                    systemImage: "photo.on.rectangle"
+                )
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(KonturTheme.accent)
+                .frame(minHeight: 44)
+            }
+            .padding(.horizontal, 9)
+        case .textOnly:
+            Button {
+                composerFocused = false
+                modelPickerOpen = true
+            } label: {
+                Label("Выбрать модель для анализа фото", systemImage: "photo.on.rectangle")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(KonturTheme.accent)
+                    .frame(minHeight: 44)
+            }
+            .padding(.horizontal, 9)
+        case .checking:
+            EmptyView()
+        }
     }
 
     private var composerPanel: some View {
@@ -452,7 +546,8 @@ struct KonturRootView: View {
                     ChatAttachmentTile(
                         attachment: attachment,
                         onPreview: { preview(attachment) },
-                        onRemove: { attachmentDraft.remove(attachment) }
+                        onRemove: { attachmentDraft.remove(attachment) },
+                        photoStatus: draftPhotoStatus
                     )
                 }
                 if attachmentDraft.isImporting {
@@ -532,7 +627,8 @@ struct KonturRootView: View {
     }
 
     private var canSendDraft: Bool {
-        !attachmentDraft.isImporting && (!trimmedDraft.isEmpty || !attachmentDraft.attachments.isEmpty)
+        !attachmentDraft.isImporting && draftPhotoStatus != .disabled
+            && (!trimmedDraft.isEmpty || !attachmentDraft.attachments.isEmpty)
     }
 
     private func send() {
@@ -679,8 +775,9 @@ private struct ChatHistoryEdgeSwipe: UIGestureRecognizerRepresentable {
 }
 
 private struct ModelSelectionPopover: View {
-    let models: [InstalledModel]
+    @ObservedObject var library: ModelLibrary
     let selectedID: String?
+    let photoStatus: (InstalledModel) -> ChatPhotoStatus
     let onSelect: (InstalledModel) -> Void
     let onManage: () -> Void
     let onCatalog: () -> Void
@@ -701,7 +798,8 @@ private struct ModelSelectionPopover: View {
     }
 
     private var contents: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        let models = library.installed
+        return VStack(alignment: .leading, spacing: 4) {
             if !models.isEmpty {
                 Text("На устройстве")
                     .font(.caption.weight(.medium))
@@ -712,6 +810,11 @@ private struct ModelSelectionPopover: View {
                 ForEach(models) { model in
                     modelRow(model)
                         .id(model.id)
+                        .task(id: model.id) {
+                            if model.photoModules == nil {
+                                await library.loadPhotoModules(for: model)
+                            }
+                        }
                 }
                 Divider().overlay(KonturTheme.line)
                     .padding(.vertical, 4)
@@ -724,15 +827,31 @@ private struct ModelSelectionPopover: View {
 
     private func modelRow(_ model: InstalledModel) -> some View {
         let isSelected = model.id == selectedID
+        let status = photoStatus(model)
         return Button {
             onSelect(model)
         } label: {
-            Text(model.name)
-                .font(.subheadline)
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(model.name)
+                        .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Text(status.title)
+                        .font(.caption)
+                        .foregroundStyle(status.color)
+                }
+                Spacer(minLength: 0)
+                if status == .enabled {
+                    Image(systemName: "photo.on.rectangle")
+                        .foregroundStyle(KonturTheme.accent)
+                        .accessibilityHidden(true)
+                }
+            }
                 .multilineTextAlignment(.leading)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 8)
-                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                .frame(maxWidth: .infinity, minHeight: 55, alignment: .leading)
                 .overlay {
                     if isSelected {
                         RoundedRectangle(cornerRadius: 9)

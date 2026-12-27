@@ -1,12 +1,38 @@
 import QuickLookThumbnailing
 import SwiftUI
 
+enum ChatPhotoStatus {
+    case enabled, disabled, download, downloading, checking, unknown, unavailable, textOnly
+
+    var title: String {
+        switch self {
+        case .enabled: "Анализ фото"
+        case .disabled: "Фото выключены"
+        case .download: "Нужен модуль для фото"
+        case .downloading: "Загрузка модуля"
+        case .checking: "Проверка поддержки фото"
+        case .unknown: "Поддержка фото не проверена"
+        case .unavailable: "Фото недоступны"
+        case .textOnly: "Только текст"
+        }
+    }
+
+    var color: Color { self == .enabled ? KonturTheme.green : KonturTheme.muted }
+}
+
 struct ChatAttachmentTile: View {
     let attachment: ChatAttachment
     let onPreview: () -> Void
     var onRemove: (() -> Void)?
+    var photoStatus: ChatPhotoStatus?
 
     private var readingStatus: String {
+        if attachment.kind == .image, let photoStatus {
+            if photoStatus == .textOnly, attachment.extractedText?.isEmpty == false {
+                return "Только текст с фото"
+            }
+            if photoStatus != .textOnly { return photoStatus.title }
+        }
         guard attachment.extractedText?.isEmpty == false else { return "Только в чате" }
         return attachment.wasTextTruncated == true ? "Фрагмент текста" : "Текст извлечён"
     }
@@ -24,11 +50,15 @@ struct ChatAttachmentTile: View {
                             .truncationMode(.middle)
                         Text(readingStatus)
                             .font(.caption)
-                            .foregroundStyle(KonturTheme.muted)
+                            .foregroundStyle(attachment.kind == .image && photoStatus == .enabled
+                                             ? KonturTheme.green : KonturTheme.muted)
                     }
-                    .frame(maxWidth: 154, alignment: .leading)
+                    .frame(minWidth: attachment.kind == .image ? (onRemove == nil ? 162 : 125) : nil,
+                           maxWidth: attachment.kind == .image ? 162 : 154, alignment: .leading)
                 }
-                .padding(7)
+                .padding(.leading, 7)
+                .padding(.trailing, onRemove == nil ? 7 : 0)
+                .padding(.vertical, 7)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)

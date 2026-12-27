@@ -48,7 +48,8 @@ enum ChatToolRunner {
         let taskRequest: String
         let route = ChatToolIntent.route(
             request: request, messages: messages, enabled: preferences.enabledTools,
-            hasLaTeXAttachment: !laTeXFiles(in: pdfAttachments).isEmpty, skills: selectedSkills
+            hasLaTeXAttachment: !laTeXFiles(in: pdfAttachments).isEmpty, skills: selectedSkills,
+            hasPhoto: messages.contains { $0.attachments.contains { $0.imageURL != nil } }
         )
         switch route {
         case .writeSkill:

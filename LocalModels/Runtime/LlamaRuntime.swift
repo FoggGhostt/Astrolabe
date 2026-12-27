@@ -10,16 +10,21 @@ struct LlamaMessage: Sendable {
         let isToolResult: Bool
         let wasTruncated: Bool
         let usesFullContext: Bool
+        let imageURL: URL?
+        let projectorURL: URL?
 
         init(
             name: String, text: String?, isToolResult: Bool = false,
-            wasTruncated: Bool = false, usesFullContext: Bool = false
+            wasTruncated: Bool = false, usesFullContext: Bool = false,
+            imageURL: URL? = nil, projectorURL: URL? = nil
         ) {
             self.name = name
             self.text = text
             self.isToolResult = isToolResult
             self.wasTruncated = wasTruncated
             self.usesFullContext = usesFullContext
+            self.imageURL = imageURL
+            self.projectorURL = projectorURL
         }
     }
 
@@ -49,6 +54,9 @@ enum LlamaError: LocalizedError {
     case promptTooLong
     case invalidPrompt
     case generationFailed
+    case imageUnavailable
+    case projectorUnavailable
+    case imageProcessing
 
     var errorDescription: String? {
         switch self {
@@ -70,6 +78,12 @@ enum LlamaError: LocalizedError {
             "Введите текст запроса."
         case .generationFailed:
             "Модель остановилась во время генерации. Попробуйте повторить запрос."
+        case .imageUnavailable:
+            "Не удалось открыть фото. Прикрепите его заново."
+        case .projectorUnavailable:
+            "Не удалось открыть модуль для фото. Проверьте, что он подходит этой модели."
+        case .imageProcessing:
+            "Не удалось обработать фото. Попробуйте другое изображение или уменьшите число вложений."
         }
     }
 }
@@ -78,14 +92,17 @@ final class LlamaRuntime: @unchecked Sendable {
     static let shared = LlamaRuntime()
     private static let log = Logger(subsystem: "dev.kontur.localmodels", category: "llama.cpp")
     private static let backend: Void = {
-        llama_log_set({ level, message, _ in
+        let logger: ggml_log_callback = { level, message, _ in
             guard let message else { return }
             if level == GGML_LOG_LEVEL_ERROR {
                 log.error("\(String(cString: message), privacy: .private)")
             } else if level == GGML_LOG_LEVEL_WARN {
                 log.warning("\(String(cString: message), privacy: .private)")
             }
-        }, nil)
+        }
+        llama_log_set(logger, nil)
+        // mtmd's default debug logger writes full prompts to stderr.
+        mtmd_helper_log_set(logger, nil)
         llama_backend_init()
     }()
 
@@ -254,12 +271,6 @@ final class LlamaRuntime: @unchecked Sendable {
         // all the context that remains after the actual prompt.
         let outputReserve = max(1, min(maxTokens ?? contextSize, contextSize / 4))
         let promptLimit = contextSize - outputReserve
-        let prompt = try promptTokens(
-            messages, model: model, vocabulary: vocabulary,
-            limit: promptLimit, lastTurnLimit: maxTokens == nil ? contextSize - 1 : promptLimit,
-            enableReasoning: enableReasoning, cancellation: cancellation
-        )
-        let outputLimit = maxTokens == nil ? contextSize - prompt.tokens.count : outputReserve
         try cancellation.check()
 
         guard let batch = llama_batch_ext_init(context) else { throw LlamaError.contextCreation }
@@ -279,17 +290,35 @@ final class LlamaRuntime: @unchecked Sendable {
         llama_sampler_chain_add(sampler, llama_sampler_init_temp(grammar == nil ? 0.7 : 0.15))
         llama_sampler_chain_add(sampler, llama_sampler_init_dist(LLAMA_DEFAULT_SEED))
 
-        for start in stride(from: 0, to: prompt.tokens.count, by: batchSize) {
-            let end = min(start + batchSize, prompt.tokens.count)
-            try decode(
-                prompt.tokens[start..<end], batch: batch, context: context,
-                position: start, lastLogit: end == prompt.tokens.count, cancellation: cancellation
-            )
-        }
-
         var utf8 = TokenText()
-        let format: LlamaOutputFormat = grammar == nil ? prompt.format : .plain
-        var output = LlamaOutput(format: format, startsInReasoning: grammar == nil && prompt.startsInReasoning)
+        let outputLimit: Int
+        let promptPosition: Int
+        let format: LlamaOutputFormat
+        var output: LlamaOutput
+        // Release the projector and the image buffers as soon as the prompt is in the KV cache.
+        do {
+            let prompt = try promptTokens(
+                messages, model: loadedModel, vocabulary: vocabulary, threads: threads,
+                limit: promptLimit, lastTurnLimit: maxTokens == nil ? contextSize - 1 : promptLimit,
+                enableReasoning: enableReasoning, cancellation: cancellation
+            )
+            outputLimit = maxTokens == nil ? contextSize - prompt.tokens.count : outputReserve
+            format = grammar == nil ? prompt.format : .plain
+            output = LlamaOutput(format: format, startsInReasoning: grammar == nil && prompt.startsInReasoning)
+            switch prompt.tokens {
+            case .text(let tokens):
+                for start in stride(from: 0, to: tokens.count, by: batchSize) {
+                    let end = min(start + batchSize, tokens.count)
+                    try decode(
+                        tokens[start..<end], batch: batch, context: context,
+                        position: start, lastLogit: end == tokens.count, cancellation: cancellation
+                    )
+                }
+                promptPosition = tokens.count
+            case .images(let images):
+                promptPosition = try images.evaluate(in: context, batchSize: batchSize, cancellation: cancellation)
+            }
+        }
         let reasoningBudget = max(1, min(outputReserve, outputLimit) / (enableReasoning ? 2 : 4))
         var reasoningTokens = 0
         var generatedTokens = 0
@@ -299,7 +328,7 @@ final class LlamaRuntime: @unchecked Sendable {
             if llama_vocab_is_eog(vocabulary, token) { break }
             let piece = try outputBytes(token, vocabulary: vocabulary, format: format)
             output.append(utf8.append(piece)).forEach(emit)
-            let position = prompt.tokens.count + generatedTokens
+            let position = promptPosition + generatedTokens
             generatedTokens += 1
             if generatedTokens == outputLimit { break }
 
@@ -408,20 +437,39 @@ final class LlamaRuntime: @unchecked Sendable {
         guard status == 0 else { throw LlamaError.generationFailed }
     }
 
+    private enum PromptTokens {
+        case text([llama_token])
+        case images(ImagePrompt)
+
+        var count: Int {
+            switch self {
+            case .text(let tokens): tokens.count
+            case .images(let prompt): prompt.tokenCount
+            }
+        }
+    }
+
+    private typealias Prompt = (tokens: PromptTokens, format: LlamaOutputFormat, startsInReasoning: Bool)
+
     private func promptTokens(
         _ inputMessages: [LlamaMessage],
-        model: OpaquePointer,
+        model: LoadedModel,
         vocabulary: OpaquePointer,
+        threads: Int,
         limit: Int,
         lastTurnLimit: Int,
         enableReasoning: Bool,
         cancellation: GenerationCancellation
-    ) throws -> (tokens: [llama_token], format: LlamaOutputFormat, startsInReasoning: Bool) {
+    ) throws -> Prompt {
         // Keep invoked skills with their user turn. They are required instructions,
         // so context fitting can drop old turns but cannot silently shorten them.
+        let hasPhotos = inputMessages.contains { $0.attachments.contains { $0.imageURL != nil } }
         let messages = inputMessages.map { message in
-            guard message.role == "user", !message.skills.isEmpty else { return message }
-            let content = SkillPrompt.content(for: message.content, skills: message.skills, purpose: message.skillPurpose) {
+            let text = hasPhotos ? VisionInput.escapingMarkers(in: message.content) : message.content
+            guard message.role == "user", !message.skills.isEmpty else {
+                return LlamaMessage(role: message.role, content: text, attachments: message.attachments)
+            }
+            let content = SkillPrompt.content(for: text, skills: message.skills, purpose: message.skillPurpose) {
                 attachmentLiteral($0, vocabulary: vocabulary)
             }
             return LlamaMessage(role: message.role, content: content, attachments: message.attachments)
@@ -429,20 +477,28 @@ final class LlamaRuntime: @unchecked Sendable {
         guard let lastUser = messages.lastIndex(where: { $0.role == "user" }) else {
             throw LlamaError.invalidPrompt
         }
-        let template = llama_model_chat_template(model, nil)
+        let template = llama_model_chat_template(model.pointer, nil)
         let source = template.map { String(cString: $0) } ?? ""
         let outputFormat = outputFormat(for: source, vocabulary: vocabulary)
         let system = messages.prefix(while: { $0.role == "system" })
         let conversation = messages[system.endIndex...lastUser]
         let attachmentByteBudget = min(8192, limit * 2)
-        typealias Prompt = (tokens: [llama_token], format: LlamaOutputFormat, startsInReasoning: Bool)
+        let photos = conversation.flatMap(\.attachments).filter { $0.imageURL != nil }
+        let vision = photos.isEmpty ? nil : try VisionInput(
+            photos: photos, model: model.pointer, useGPU: model.usesGPU, threads: threads, cancellation: cancellation
+        )
         func encode(_ history: [LlamaMessage]) throws -> Prompt {
             try cancellation.check()
             let formatted = try format(
                 history, template: template, source: source,
                 outputFormat: outputFormat, enableReasoning: enableReasoning
             )
-            let tokens = try tokenize(formatted.text, vocabulary: vocabulary, parseSpecial: formatted.usesTemplate)
+            let tokens: PromptTokens
+            if let vision {
+                tokens = .images(try vision.tokenize(formatted.text, parseSpecial: formatted.usesTemplate))
+            } else {
+                tokens = .text(try tokenize(formatted.text, vocabulary: vocabulary, parseSpecial: formatted.usesTemplate))
+            }
             let tail = formatted.text.trimmingCharacters(in: .whitespacesAndNewlines)
             let startsInReasoning = outputFormat == .think && tail.hasSuffix("<think>")
                 || outputFormat == .gemma4 && tail.hasSuffix("<|channel>thought")
@@ -500,7 +556,14 @@ final class LlamaRuntime: @unchecked Sendable {
 
         var firstTurn = conversation.startIndex
         while true {
-            let history = Array(system) + conversation[firstTurn...]
+            var history = Array(system) + conversation[firstTurn...]
+            // A follow-up must keep the actual photos even when their original turn is pruned.
+            if !photos.isEmpty && !history.contains(where: { $0.attachments.contains { $0.imageURL != nil } }) {
+                let turn = history[system.count]
+                history[system.count] = LlamaMessage(
+                    role: turn.role, content: turn.content, attachments: photos + turn.attachments
+                )
+            }
             let isLastTurn = firstTurn == lastUser
             let hasAttachments = history.contains { $0.role == "user" && !$0.attachments.isEmpty }
             let fullByteCount = history.filter { $0.role == "user" }.flatMap(\.attachments)
@@ -520,6 +583,7 @@ final class LlamaRuntime: @unchecked Sendable {
                     }
                 }
 
+                if vision != nil { throw LlamaError.promptTooLong }
                 // Keep the original request when even the attachment descriptions take too much room.
                 let original = conversation[lastUser]
                 let content = original.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -549,7 +613,7 @@ final class LlamaRuntime: @unchecked Sendable {
         vocabulary: OpaquePointer
     ) -> [LlamaMessage] {
         let attachments = messages.filter { $0.role == "user" }.flatMap(\.attachments)
-        let readable = attachments.filter { !$0.usesFullContext && $0.text?.isEmpty == false }
+        let readable = attachments.filter { $0.imageURL == nil && !$0.usesFullContext && $0.text?.isEmpty == false }
         let fullSizes = attachments.filter(\.usesFullContext).compactMap { $0.text?.utf8.count }.sorted()
         var remaining = fullContextByteBudget
         var fullBytes = fullContextByteBudget
@@ -570,7 +634,7 @@ final class LlamaRuntime: @unchecked Sendable {
         let toolBytes = toolBudget / max(1, toolCount)
         return messages.map { message in
             guard message.role == "user", !message.attachments.isEmpty else { return message }
-            let details = message.attachments.map { attachment in
+            let details = message.attachments.filter { $0.imageURL == nil }.map { attachment in
                 let filename = utf8Prefix(attachment.name, byteLimit: 160)
                     .components(separatedBy: .newlines).joined(separator: " ")
                 let name = attachmentLiteral(filename, vocabulary: vocabulary)
@@ -601,13 +665,15 @@ final class LlamaRuntime: @unchecked Sendable {
             let content = message.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 ? "Обработай вложения."
                 : message.content
-            let sections = message.attachments.contains(where: \.isToolResult) ? details + [content] : [content] + details
-            return LlamaMessage(role: message.role, content: sections.joined(separator: "\n\n"))
+            let markers = message.attachments.filter { $0.imageURL != nil }.map { _ in VisionInput.marker }
+            let sections = message.attachments.contains(where: \.isToolResult)
+                ? details + [content] : [content] + details
+            return LlamaMessage(role: message.role, content: (markers + sections).joined(separator: "\n\n"))
         }
     }
 
     private func attachmentLiteral(_ text: String, vocabulary: OpaquePointer) -> String {
-        var literal = text.replacingOccurrences(of: "\0", with: "\u{fffd}")
+        var literal = VisionInput.escapingMarkers(in: text)
         guard literal.contains("<") || literal.contains("["),
               let tokens = try? tokenize(literal, vocabulary: vocabulary, parseSpecial: true, addSpecial: false)
         else { return literal }
@@ -776,7 +842,7 @@ private final class LoadedModel {
     deinit { llama_model_free(pointer) }
 }
 
-private final class GenerationCancellation: @unchecked Sendable {
+final class GenerationCancellation: @unchecked Sendable {
     private let lock = NSLock()
     private var cancelled = false
 

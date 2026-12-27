@@ -12,6 +12,7 @@ struct ChatMessage: Codable, Equatable, Identifiable {
     var text: String
     var reasoning: String?
     var reachedContextLimit: Bool?
+    var usedPhotoAnalysis: Bool?
     var toolActivity: ChatToolActivity?
     private let storedAttachments: [ChatAttachment]?
     private let storedSkills: [ChatSkill]?
@@ -24,7 +25,7 @@ struct ChatMessage: Codable, Equatable, Identifiable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, role, text, reasoning, reachedContextLimit, toolActivity
+        case id, role, text, reasoning, reachedContextLimit, toolActivity, usedPhotoAnalysis
         case storedAttachments = "attachments"
         case storedSkills = "skills"
     }
@@ -102,7 +103,11 @@ final class ChatStore: ObservableObject {
         guard !isGenerating, !prompt.isEmpty || !attachments.isEmpty,
               prompt.isEmpty || model != nil || directLaTeX else { return false }
 
-        let hasReadableAttachment = attachments.contains { $0.extractedText?.isEmpty == false }
+        let projectorURL = model?.projectorURL
+        let hasPhotos = attachments.contains { $0.kind == .image }
+        guard !hasPhotos || model?.photoModule == nil || projectorURL != nil else { return false }
+        let analyzePhotos = hasPhotos && projectorURL != nil
+        let hasReadableAttachment = analyzePhotos || attachments.contains { $0.extractedText?.isEmpty == false }
         let modelURL: URL?
         if let model, directLaTeX || !prompt.isEmpty || hasReadableAttachment {
             let url = ModelLibrary.fileURL(for: model)
@@ -119,7 +124,8 @@ final class ChatStore: ObservableObject {
         }
 
         errorMessage = nil
-        let message = ChatMessage(.user, text: prompt, attachments: attachments, skills: selectedSkills)
+        var message = ChatMessage(.user, text: prompt, attachments: attachments, skills: selectedSkills)
+        if analyzePhotos { message.usedPhotoAnalysis = true }
         messages.append(message)
         guard saveCurrent() else {
             messages.removeLast()
@@ -127,7 +133,10 @@ final class ChatStore: ObservableObject {
         }
         guard modelURL != nil || directLaTeX else { return true }
 
-        let input = modelInput(summarizeAttachmentIn: prompt.isEmpty ? message.id : nil)
+        let input = modelInput(
+            summarizeAttachmentIn: prompt.isEmpty ? message.id : nil,
+            projectorURL: projectorURL
+        )
         let toolAttachments = messages.reversed().flatMap(\.attachments)
         let reply = ChatMessage(.assistant, text: "")
         messages.append(reply)
@@ -210,12 +219,16 @@ final class ChatStore: ObservableObject {
         }
     }
 
-    private func modelInput(summarizeAttachmentIn attachmentMessageID: UUID?) -> [LlamaMessage] {
+    private func modelInput(summarizeAttachmentIn attachmentMessageID: UUID?, projectorURL: URL?) -> [LlamaMessage] {
+        let photoTurn = projectorURL == nil ? nil : photoTurnForRequest()
         var turns: [LlamaMessage] = []
         for message in messages {
-            var text = attachmentMessageID == message.id
-                ? "Кратко опиши содержимое вложений, текст которых доступен."
-                : message.text
+            var text = message.text
+            if attachmentMessageID == message.id {
+                text = photoTurn == message.id
+                    ? "Опиши, что изображено на фото."
+                    : "Кратко опиши содержимое вложений, текст которых доступен."
+            }
             if text.isEmpty, let activity = message.toolActivity, let error = activity.error {
                 text = "Ошибка инструмента \(activity.tool.rawValue): \(error)"
             }
@@ -228,8 +241,14 @@ final class ChatStore: ObservableObject {
             if text.isEmpty, let skill = message.toolActivity?.createdSkill {
                 text = "Создан скилл «\(skill.title)» (\(skill.mention))."
             }
-            let attachments = message.attachments.map {
-                LlamaMessage.Attachment(name: $0.name, text: $0.extractedText, wasTruncated: $0.wasTextTruncated == true)
+            let attachments = message.attachments.map { attachment in
+                let includePhoto = message.id == photoTurn && attachment.kind == .image
+                return LlamaMessage.Attachment(
+                    name: attachment.name, text: attachment.extractedText,
+                    wasTruncated: attachment.wasTextTruncated == true,
+                    imageURL: includePhoto ? attachment.fileURL : nil,
+                    projectorURL: includePhoto ? projectorURL : nil
+                )
             }
             guard !attachments.isEmpty || text.contains(where: { !$0.isWhitespace }) else { continue }
             let role = message.role.rawValue
@@ -246,6 +265,23 @@ final class ChatStore: ObservableObject {
             }
         }
         return turns
+    }
+
+    private func photoTurnForRequest() -> UUID? {
+        // A follow-up can refer to the photo without naming it again.
+        guard let current = messages.last, current.role == .user else { return nil }
+        if current.attachments.contains(where: { $0.kind == .image }) { return current.id }
+        guard current.attachments.isEmpty else { return nil }
+        let previous = messages.dropLast().reversed().lazy.filter { $0.role == .user }
+        if let latest = previous.first, latest.attachments.contains(where: { $0.kind == .image }) {
+            return latest.id
+        }
+        let words = current.text.lowercased().split { !$0.isLetter }
+        let referencesPhoto = words.contains { word in
+            ["фото", "сним", "изображен", "картин", "photo", "image", "picture"].contains { word.hasPrefix($0) }
+        }
+        guard referencesPhoto else { return nil }
+        return previous.first { $0.attachments.contains { $0.kind == .image } }?.id
     }
 
     private func buffer(_ delta: LlamaDelta, for id: UUID) {

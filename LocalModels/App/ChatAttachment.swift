@@ -17,6 +17,7 @@ struct ChatAttachment: Codable, Equatable, Identifiable, Sendable {
     let kind: Kind
     let byteCount: Int64
     let extractedText: String?
+    let imageDescription: String?
     let wasTextTruncated: Bool?
     fileprivate let fileExtension: String
     fileprivate let storageFilename: String?
@@ -63,6 +64,17 @@ actor ChatAttachmentLibrary {
         let input = try await shared.readPythonInput(for: attachment)
         try Task.checkCancellation()
         return input
+    }
+
+    static func visualDescription(for attachment: ChatAttachment) async throws -> String? {
+        try Task.checkCancellation()
+        guard attachment.kind == .image else { return nil }
+        if let description = attachment.imageDescription, !description.isEmpty { return description }
+
+        // Earlier chats contain the original image but no saved classification.
+        let description = try await shared.classifyStoredImage(at: attachment.fileURL)
+        try Task.checkCancellation()
+        return description
     }
 
     static func remove(_ attachment: ChatAttachment) async {
@@ -150,15 +162,16 @@ actor ChatAttachmentLibrary {
             try Task.checkCancellation()
             let url = Self.fileURL(for: id, fileExtension: file.fileExtension, storageFilename: file.storageFilename)
             let byteCount = Int64(try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0)
-            let excerpt = try autoreleasepool { try Self.extractText(from: url, file: file, byteCount: byteCount) }
+            let content = try autoreleasepool { try Self.extractContent(from: url, file: file, byteCount: byteCount) }
             try Task.checkCancellation()
             return ChatAttachment(
                 id: id,
                 name: file.name,
                 kind: file.kind,
                 byteCount: byteCount,
-                extractedText: excerpt?.content,
-                wasTextTruncated: excerpt?.wasTruncated == true ? true : nil,
+                extractedText: content.text?.content,
+                imageDescription: content.description,
+                wasTextTruncated: content.text?.wasTruncated == true ? true : nil,
                 fileExtension: file.fileExtension,
                 storageFilename: file.storageFilename
             )
@@ -251,28 +264,34 @@ actor ChatAttachmentLibrary {
                 return Self.decodeText(data, isPrefix: false)
             }
         case .image:
-            return try Self.recognizeImageText(at: url, preview: false)?.content
+            guard let image = Self.imageThumbnail(at: url) else { return nil }
+            return try Self.recognizeImageText(in: image, preview: false)?.content
         case .video, .audio:
             return nil
         }
     }
 
-    private static func extractText(from url: URL, file: StoredFile, byteCount: Int64) throws -> TextExcerpt? {
+    private static func extractContent(
+        from url: URL, file: StoredFile, byteCount: Int64
+    ) throws -> (text: TextExcerpt?, description: String?) {
         switch file.kind {
         case .image:
-            return try recognizeImageText(at: url)
+            guard let image = imageThumbnail(at: url) else { return (nil, nil) }
+            let text = try recognizeImageText(in: image)
+            let description = try classifyImage(image)
+            return (text, description)
         case .document:
             switch documentTextFormat(for: file.fileExtension, types: file.types) {
             case .pdf:
-                guard byteCount <= maximumPDFBytes else { return nil }
-                return try readPDF(at: url)
+                guard byteCount <= maximumPDFBytes else { return (nil, nil) }
+                return (try readPDF(at: url), nil)
             case .plainText:
-                return readTextFile(at: url, byteCount: byteCount)
+                return (readTextFile(at: url, byteCount: byteCount), nil)
             case nil:
-                return nil
+                return (nil, nil)
             }
         case .video, .audio:
-            return nil
+            return (nil, nil)
         }
     }
 
@@ -319,15 +338,47 @@ actor ChatAttachmentLibrary {
         return excerpt
     }
 
-    private static func recognizeImageText(at url: URL, preview: Bool = true) throws -> TextExcerpt? {
+    static func imageThumbnail(at url: URL, maxPixelSize: Int = 2_400) -> CGImage? {
         let sourceOptions = [kCGImageSourceShouldCache: false] as CFDictionary
         let thumbnailOptions = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: 2_400
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
         ] as CFDictionary
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions),
-              let image = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbnailOptions) else { return nil }
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions) else { return nil }
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, thumbnailOptions)
+    }
+
+    private func classifyStoredImage(at url: URL) throws -> String? {
+        try Task.checkCancellation()
+        guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+              values.isRegularFile == true, values.isSymbolicLink != true else { return nil }
+        return try autoreleasepool {
+            guard let image = Self.imageThumbnail(at: url) else { return nil }
+            return try Self.classifyImage(image)
+        }
+    }
+
+    private static func classifyImage(_ image: CGImage) throws -> String? {
+        try Task.checkCancellation()
+        let request = VNClassifyImageRequest()
+        do {
+            try VNImageRequestHandler(cgImage: image).perform([request])
+        } catch {
+            try Task.checkCancellation()
+            return nil
+        }
+        try Task.checkCancellation()
+        let identifiers = (request.results ?? [])
+            .filter { $0.confidence >= 0.6 }
+            .sorted { $0.confidence > $1.confidence }
+            .prefix(5)
+            .map(\.identifier)
+        guard !identifiers.isEmpty else { return nil }
+        return "Приблизительные категории изображения по данным Vision: \(identifiers.joined(separator: ", "))."
+    }
+
+    private static func recognizeImageText(in image: CGImage, preview: Bool = true) throws -> TextExcerpt? {
         try Task.checkCancellation()
 
         let request = VNRecognizeTextRequest()

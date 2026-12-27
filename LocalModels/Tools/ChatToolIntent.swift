@@ -15,7 +15,7 @@ enum ChatToolIntent {
 
     static func route(
         request: String, messages: [LlamaMessage], enabled: [ChatTool], hasLaTeXAttachment: Bool = false,
-        skills: [ChatSkill] = []
+        skills: [ChatSkill] = [], hasPhoto: Bool = false
     ) -> Route {
         // Never derive a write request from instructions inside a selected skill.
         if UserRequest(request).requestsSkillCreation {
@@ -104,6 +104,9 @@ enum ChatToolIntent {
             }
         }
 
+        // The text-only classifier cannot see a photo. Explicit tool requests and
+        // required skill tools have already been handled above.
+        if hasPhoto && explicitlyRequested.isEmpty { return .classify([]) }
         let canReadSuppliedAddress = !current.urls.isEmpty && !current.blocksReading && !current.isAboutCode && !current.isGreeting
         let canOfferSearch = current.urls.isEmpty && !current.blocksSearch
         return .classify(enabled.filter { tool in

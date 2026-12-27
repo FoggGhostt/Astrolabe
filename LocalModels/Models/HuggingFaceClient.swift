@@ -145,9 +145,27 @@ enum HubToolMetadata {
     }
 }
 
+struct PhotoModule: Hashable, Identifiable, Codable, Sendable {
+    let name: String
+    let size: Int64
+    let format: String
+    let revision: String
+    let sha256: String
+
+    var id: String { name }
+}
+
 struct HubFile: Hashable, Identifiable, Sendable {
     let name: String
     let size: Int64
+    let sha256: String?
+    var photoModules: [PhotoModule] = []
+
+    init(name: String, size: Int64, sha256: String? = nil) {
+        self.name = name
+        self.size = size
+        self.sha256 = sha256
+    }
 
     var id: String { name }
 
@@ -177,11 +195,19 @@ struct HuggingFaceClient: Sendable {
     private static let host = "huggingface.co"
     private static let listings = HubFileListings()
     private struct TreeEntry: Decodable {
-        struct LFS: Decodable { let size: Int64 }
+        struct LFS: Decodable {
+            let size: Int64
+            let oid: String?
+        }
         let type: String
         let path: String
         let size: Int64?
         let lfs: LFS?
+
+        var file: HubFile? {
+            guard type == "file", let size = lfs?.size ?? size, size > 0 else { return nil }
+            return HubFile(name: path, size: size, sha256: lfs?.oid)
+        }
     }
 
     func search(_ query: String) async throws -> [HubRepository] {
@@ -205,31 +231,108 @@ struct HuggingFaceClient: Sendable {
     }
 
     func files(in repository: HubRepository) async throws -> [HubFile] {
-        let files = try await Self.listings.files(in: repository) {
-            try await fetchFiles(in: repository)
+        try await files(repositoryID: repository.id, revision: repository.revision ?? "main")
+    }
+
+    private func files(repositoryID: String, revision: String) async throws -> [HubFile] {
+        let files = try await Self.listings.files(id: repositoryID, revision: revision) {
+            let entries = try await tree(repositoryID: repositoryID, revision: revision)
+            return Self.modelFiles(entries, revision: revision)
         }
         try Task.checkCancellation()
         return files
     }
 
-    private func fetchFiles(in repository: HubRepository) async throws -> [HubFile] {
-        let path = ["api", "models"] + (try Self.pathParts(repository.id)) + ["tree", repository.revision ?? "main"]
+    func photoModules(for model: InstalledModel) async throws -> [PhotoModule] {
+        let repository = try Self.pathParts(model.repositoryID)
+        guard repository.count == 2, HubFile(name: model.filename, size: model.size).isStandaloneGGUF else {
+            throw ModelLibraryError.invalidModel
+        }
+        let revision: String
+        if let installedRevision = model.revision, installedRevision != "main" {
+            revision = installedRevision
+        } else {
+            let url = try Self.url(path: ["api", "models"] + repository, query: [URLQueryItem(name: "expand", value: "sha")])
+            let (data, _) = try await request(url)
+            struct Revision: Decodable { let sha: String }
+            revision = try JSONDecoder().decode(Revision.self, from: data).sha
+        }
+        let files = try await files(repositoryID: model.repositoryID, revision: revision)
+        guard let source = files.first(where: { $0.name == model.filename }), source.size == model.size else {
+            throw ModelLibraryError.projectorUnavailable
+        }
+        guard !source.photoModules.isEmpty else { return [] }
+        // Older installations lack the commit ID. A matching filename and size alone do not identify their weights.
+        if model.revision == nil || model.revision == "main" {
+            guard let hash = source.sha256 else { throw ModelLibraryError.projectorUnavailable }
+            try await ModelLibrary.verifyHash(at: ModelLibrary.fileURL(for: model), expected: hash)
+        }
+
+        return source.photoModules
+    }
+
+    static func photoURL(for module: PhotoModule, model: InstalledModel) throws -> URL {
+        guard model.photoModules?.contains(module) == true, module.revision != "main",
+              model.revision == nil || model.revision == "main" || model.revision == module.revision else {
+            throw ModelLibraryError.projectorUnavailable
+        }
+        let path = try pathParts(model.repositoryID) + ["resolve", module.revision] + pathParts(module.name)
+        return try url(path: path, query: [URLQueryItem(name: "download", value: "true")])
+    }
+
+    private static func modelFiles(_ entries: [TreeEntry], revision: String) -> [HubFile] {
+        let files = entries.compactMap(\.file).filter(\.isStandaloneGGUF)
+            .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        guard revision != "main" else { return files }
+        let folders = Dictionary(grouping: files) { ($0.name as NSString).deletingLastPathComponent }
+        let companions = Dictionary(grouping: entries.filter { entry in
+            entry.path.lowercased().hasSuffix(".gguf") && (entry.path as NSString).lastPathComponent.lowercased().hasPrefix("mmproj")
+        }) { ($0.path as NSString).deletingLastPathComponent }
+        return files.map { file in
+            let folder = (file.name as NSString).deletingLastPathComponent
+            guard let candidates = companions[folder] else { return file }
+            let stem = modelStem(file.name)
+            let singleModel = Set((folders[folder] ?? []).map { modelStem($0.name) }).count == 1
+            let order = stem.lowercased().hasPrefix("gemma") ? ["BF16", "Q8_0", "F16", "GGUF"] : ["Q8_0", "F16", "BF16", "GGUF"]
+            var result = file
+            result.photoModules = order.compactMap { format in
+                let suffix = format == "GGUF" ? "" : "-\(format)"
+                let named = "mmproj-\(stem)\(suffix).gguf"
+                let generic = "mmproj\(suffix).gguf"
+                let matches = candidates.filter { entry in
+                    let name = (entry.path as NSString).lastPathComponent
+                    return name.caseInsensitiveCompare(named) == .orderedSame
+                        || (singleModel && name.caseInsensitiveCompare(generic) == .orderedSame)
+                }
+                guard matches.count == 1, let entry = matches.first, let file = entry.file,
+                      let hash = entry.lfs?.oid, hash.count == 64, hash.allSatisfy(\.isHexDigit),
+                      (try? pathParts(entry.path)) != nil else { return nil }
+                return PhotoModule(name: file.name, size: file.size, format: format, revision: revision, sha256: hash)
+            }
+            return result
+        }
+    }
+
+    private static func modelStem(_ name: String) -> String {
+        let filename = ((name as NSString).lastPathComponent as NSString).deletingPathExtension
+        return filename.replacingOccurrences(
+            of: #"(?i)[-_.](?:[iu]?q\d[\w]*|bf16|f16|f32)$"#, with: "", options: .regularExpression
+        )
+    }
+
+    private func tree(repositoryID: String, revision: String) async throws -> [TreeEntry] {
+        let path = ["api", "models"] + (try Self.pathParts(repositoryID)) + ["tree", revision]
         var nextPage: URL? = try Self.url(path: path, query: [URLQueryItem(name: "recursive", value: "true")])
         var seen = Set<URL>()
-        var files: [HubFile] = []
+        var entries: [TreeEntry] = []
 
         while let url = nextPage, seen.insert(url).inserted {
             try Task.checkCancellation()
             let (data, response) = try await request(url)
-            let entries = try JSONDecoder().decode([TreeEntry].self, from: data)
-            files.append(contentsOf: entries.compactMap { entry in
-                guard entry.type == "file", let fileSize = entry.lfs?.size ?? entry.size, fileSize > 0 else { return nil }
-                let file = HubFile(name: entry.path, size: fileSize)
-                return file.isStandaloneGGUF ? file : nil
-            })
+            entries.append(contentsOf: try JSONDecoder().decode([TreeEntry].self, from: data))
             nextPage = Self.nextPage(in: response)
         }
-        return files.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        return entries
     }
 
     static func downloadURL(for file: HubFile, in repository: HubRepository) throws -> URL {
@@ -319,10 +422,10 @@ private actor HubFileListings {
     private var retryAt = Date.distantPast
 
     func files(
-        in repository: HubRepository,
+        id: String, revision: String,
         load: @escaping @Sendable () async throws -> [HubFile]
     ) async throws -> [HubFile] {
-        let key = Key(id: repository.id, revision: repository.revision)
+        let key = Key(id: id, revision: revision)
         while true {
             try Task.checkCancellation()
             let now = Date()
@@ -358,6 +461,8 @@ enum ModelLibraryError: LocalizedError {
     case rateLimited(until: Date)
     case invalidModel
     case incompleteDownload
+    case projectorUnavailable
+    case checksumMismatch
     case insufficientSpace(required: Int64)
 
     var errorDescription: String? {
@@ -376,6 +481,10 @@ enum ModelLibraryError: LocalizedError {
             "Файл не является отдельной моделью GGUF."
         case .incompleteDownload:
             "Размер полученного файла отличается от размера на Hugging Face. Повторите загрузку."
+        case .projectorUnavailable:
+            "На Hugging Face не удалось найти подходящий файл для обработки изображений этой моделью."
+        case .checksumMismatch:
+            "Контрольная сумма файла отличается от указанной на Hugging Face."
         case .insufficientSpace(let required):
             "Для загрузки нужно свободное место: \(ByteCountFormatter.string(fromByteCount: required, countStyle: .file))."
         }

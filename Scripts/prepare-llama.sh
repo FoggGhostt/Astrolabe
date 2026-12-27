@@ -6,7 +6,7 @@ vendor="$root/Vendor"
 revision="499cfcc9dbe3fe36309d4e27e983775fda00f70f"
 archive_sha="9d6b2cdb21285709122c7f956fbfeba881f454bc6183b0b89614d74df50d94fc"
 sim_arch="$(uname -m)"
-build_id="${revision}-${sim_arch}-1"
+build_id="${revision}-${sim_arch}-2"
 
 if [[ -f "$vendor/llama.xcframework/Info.plist" && -f "$vendor/.llama-build-id" ]] &&
    [[ "$(cat "$vendor/.llama-build-id")" == "$build_id" ]]; then
@@ -60,10 +60,10 @@ build_slice() {
         -DCMAKE_XCODE_ATTRIBUTE_DEBUG_INFORMATION_FORMAT=dwarf \
         -DBUILD_SHARED_LIBS=OFF -DLLAMA_BUILD_COMMON=OFF -DLLAMA_BUILD_APP=OFF \
         -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TOOLS=OFF \
-        -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_MTMD=OFF -DLLAMA_OPENSSL=OFF \
+        -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_MTMD=ON -DMTMD_VIDEO=OFF -DLLAMA_OPENSSL=OFF \
         -DGGML_NATIVE=OFF -DGGML_OPENMP=OFF -DGGML_BLAS=OFF -DGGML_CCACHE=OFF \
         -DGGML_METAL="$metal" -DGGML_METAL_EMBED_LIBRARY=ON -DGGML_METAL_TARGET_OS=ios
-    cmake --build "$build" --config Release --target llama -j "$jobs" -- -quiet
+    cmake --build "$build" --config Release --target mtmd -j "$jobs" -- -quiet
 
     mkdir -p "$framework/Headers" "$framework/Modules"
     while IFS= read -r -d '' library; do
@@ -71,12 +71,15 @@ build_slice() {
     done < <(find "$build" -name 'lib*.a' -print0)
     xcrun libtool -static -o "$framework/llama" "${libraries[@]}"
     cp "$work/src/include/llama.h" "$framework/Headers/"
+    cp "$work/src/tools/mtmd/"{mtmd.h,mtmd-helper.h} "$framework/Headers/"
     for header in ggml.h ggml-cpu.h ggml-backend.h ggml-opt.h ggml-alloc.h gguf.h; do
         cp "$work/src/ggml/include/$header" "$framework/Headers/"
     done
     cat > "$framework/Modules/module.modulemap" <<'MODULE'
 framework module llama {
     umbrella header "llama.h"
+    header "mtmd.h"
+    header "mtmd-helper.h"
     export *
     link "c++"
     link framework "Accelerate"

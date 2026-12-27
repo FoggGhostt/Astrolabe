@@ -77,6 +77,18 @@ struct SkillToolIntentTests {
             throw TestFailure("Ordinary Google search no longer routes correctly")
         }
         try checkSkillToolRouting(enabled: enabled)
+        let photoQuestion = "Что изображено на фото?"
+        let photoTurn = LlamaMessage(role: "user", content: photoQuestion)
+        guard case .classify(let tools) = ChatToolIntent.route(
+            request: photoQuestion, messages: [photoTurn], enabled: enabled, hasPhoto: true
+        ), tools.isEmpty else {
+            throw TestFailure("A photo question reached the text-only tool classifier")
+        }
+        guard case .search = ChatToolIntent.route(
+            request: "Погугли примеры скиллов", messages: [photoTurn], enabled: enabled, hasPhoto: true
+        ) else {
+            throw TestFailure("A previous photo suppressed an explicit search request")
+        }
 
         try expect(ChatToolIntent.requestedSkillName(in: positive[0]) == "release-notes", "Parenthesized alias was lost")
         try expect(ChatToolIntent.requestedSkillName(in: "Создай скилл с именем @Release-Notes") == "release-notes", "Explicit name should normalize")
