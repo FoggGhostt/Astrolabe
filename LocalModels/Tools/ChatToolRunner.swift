@@ -23,22 +23,35 @@ struct ChatToolActivity: Codable, Equatable {
 
 @MainActor
 enum ChatToolRunner {
-    static func telegramReply(modelURL: URL, request: String, useGPU: Bool) async throws -> [LlamaMessage] {
+    enum ShortcutReply {
+        case generate([LlamaMessage])
+        case sent(String)
+    }
+
+    static func telegramReply(
+        modelURL: URL, request: String, useGPU: Bool, confirm: @escaping @MainActor (TelegramDraft) async throws -> Bool
+    ) async throws -> ShortcutReply {
         let messages = [LlamaMessage(role: "user", content: request)]
         let route = ChatToolIntent.route(request: request, messages: messages, enabled: [.telegram])
-        guard case .require(.telegram) = route else { return messages }
+        guard case .require(.telegram) = route else { return .generate(messages) }
+        if ChatToolIntent.requestsTelegramSend(request) {
+            let result = try await prepareTelegramMessage(
+                modelURL: modelURL, request: request, messages: messages, useGPU: useGPU, confirm: confirm
+            )
+            return .sent(result)
+        }
 
         var failure: String?
         let result = try await prepareReply(
             modelURL: modelURL, messages: messages, request: request, attachments: [],
-            useGPU: useGPU, allowTelegramSend: false
+            useGPU: useGPU
         ) { activity in
             failure = activity.error
         }
         guard let result else {
             throw TelegramShortcutError(message: failure ?? "Не удалось выполнить запрос к Telegram.")
         }
-        return result
+        return .generate(result)
     }
 
     private struct TelegramShortcutError: LocalizedError {
@@ -63,7 +76,6 @@ enum ChatToolRunner {
         currentAttachments: [ChatAttachment]? = nil,
         selectedSkills: [ChatSkill] = [],
         useGPU: Bool = true,
-        allowTelegramSend: Bool = true,
         update: (ChatToolActivity) -> Void
     ) async throws -> [LlamaMessage]? {
         let preferences = ChatToolPreferences.shared
@@ -100,11 +112,6 @@ enum ChatToolRunner {
             update(ChatToolActivity(tool: .webSearch, status: .failed, error: "Напиши, что искать в интернете."))
             return nil
         case .require(.telegram) where ChatToolIntent.requestsTelegramSend(request):
-            guard allowTelegramSend else {
-                update(ChatToolActivity(tool: .telegram, status: .failed,
-                                        error: "Для отправки откройте чат в Astrolabe."))
-                return nil
-            }
             guard let modelURL else { return nil }
             update(ChatToolActivity(tool: .telegram, status: .running, progress: "Готовлю сообщение…"))
             do {
@@ -206,7 +213,7 @@ enum ChatToolRunner {
         guard let tool = call.tool else { return messages }
         let result = try await runAndReport(
             call, modelURL: modelURL, taskRequest: taskRequest, messages: messages, attachments: attachments,
-            pdfAttachments: pdfAttachments, allowTelegramSend: allowTelegramSend, update: update
+            pdfAttachments: pdfAttachments, update: update
         )
         guard let result else {
             guard tool == .runPython, let turn = messages.last,
@@ -229,7 +236,7 @@ enum ChatToolRunner {
 
     private static func runAndReport(
         _ call: Call, modelURL: URL?, taskRequest: String, messages: [LlamaMessage],
-        attachments: [ChatAttachment], pdfAttachments: [ChatAttachment], allowTelegramSend: Bool,
+        attachments: [ChatAttachment], pdfAttachments: [ChatAttachment],
         update: (ChatToolActivity) -> Void
     ) async throws -> String? {
         guard let tool = call.tool else { return nil }
@@ -244,7 +251,7 @@ enum ChatToolRunner {
         do {
             let output = try await run(
                 call, modelURL: modelURL, request: taskRequest, messages: messages,
-                attachments: attachments, pdfAttachments: pdfAttachments, allowTelegramSend: allowTelegramSend
+                attachments: attachments, pdfAttachments: pdfAttachments
             ) { activity in
                 if activity.tool == .latexPDF, let text = activity.output,
                    text.contains(where: { !$0.isWhitespace }) {
@@ -452,13 +459,15 @@ enum ChatToolRunner {
     }
 
     private static func prepareTelegramMessage(
-        modelURL: URL, request: String, messages: [LlamaMessage], useGPU: Bool
+        modelURL: URL, request: String, messages: [LlamaMessage], useGPU: Bool,
+        confirm: (@MainActor (TelegramDraft) async throws -> Bool)? = nil
     ) async throws -> String {
         let service = TelegramService.shared
         let receiver: String
         if let chat = try await service.recipient(for: request) {
             receiver = String(chat.id)
         } else {
+            guard confirm == nil else { throw TelegramError("Уточните название или ID получателя в Telegram.") }
             let hints = try await service.chatHints(for: request)
             let selection = LlamaMessage(
                 role: "user", content: """
@@ -498,7 +507,9 @@ enum ChatToolRunner {
         let draft = try await LlamaRuntime.shared.generateToolRequest(
             modelURL: modelURL, message: prompt, grammar: nil, useGPU: useGPU
         )
-        return try await service.execute(action: "send", chat: receiver, text: draft, limit: nil, request: request)
+        return try await service.execute(
+            action: "send", chat: receiver, text: draft, limit: nil, request: request, confirm: confirm
+        )
     }
 
     private enum Output {
@@ -516,7 +527,6 @@ enum ChatToolRunner {
         messages: [LlamaMessage],
         attachments: [ChatAttachment],
         pdfAttachments: [ChatAttachment],
-        allowTelegramSend: Bool,
         update: (ChatToolActivity) -> Void
     ) async throws -> Output {
         switch call {
@@ -533,7 +543,7 @@ enum ChatToolRunner {
             }
             return .text(try await TelegramService.shared.execute(
                 action: query.action, chat: query.chat, text: query.text, limit: query.limit,
-                allowSend: allowTelegramSend, request: request
+                request: request
             ))
         case let .python(code, input, name):
             var data = input
@@ -1247,8 +1257,7 @@ extension ChatToolRunner {
             var failure: String?
             let result = try await runAndReport(
                 call, modelURL: modelURL, taskRequest: tool == .fetchURL ? goal : request,
-                messages: messages, attachments: attachments, pdfAttachments: pdfAttachments,
-                allowTelegramSend: canSend
+                messages: messages, attachments: attachments, pdfAttachments: pdfAttachments
             ) { activity in
                 failure = activity.error
                 if tool == .webSearch, let sources = activity.sources {

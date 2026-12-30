@@ -383,8 +383,10 @@ extension TelegramService {
         try TelegramChat.recipient(in: request, among: await allowedChats())
     }
 
-    func execute(action: String, chat: String?, text: String?, limit: Int?, allowSend: Bool = true,
-                 request: String = "") async throws -> String {
+    func execute(
+        action: String, chat: String?, text: String?, limit: Int?, request: String = "",
+        confirm: (@MainActor (TelegramDraft) async throws -> Bool)? = nil
+    ) async throws -> String {
         if action == "read" {
             return try await readHistory(chat: chat, limit: limit, request: request).text
         }
@@ -399,14 +401,11 @@ extension TelegramService {
         let target = try TelegramChat.resolve(query, among: allowed, request: request)
         switch action {
         case "send":
-            guard allowSend else {
-                throw TelegramError("Для отправки откройте чат в Astrolabe.")
-            }
             let parts = try TelegramMessageParts.split(text ?? "")
             if ChatToolPreferences.shared.confirmTelegramSend {
-                guard try await confirm(TelegramDraft(chat: target, parts: parts)) else {
-                    return "Отправка отменена."
-                }
+                let draft = TelegramDraft(chat: target, parts: parts)
+                let approved = try await (confirm ?? self.confirm)(draft)
+                guard approved else { return "Отправка отменена." }
             }
             for (index, part) in parts.enumerated() {
                 do {

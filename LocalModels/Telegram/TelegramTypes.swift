@@ -115,6 +115,14 @@ extension TelegramChat {
     }
 
     static func recipient(in request: String, among allowed: [Self]) throws -> Self? {
+        // Only an ID in the address, before the message body, can select a chat.
+        let addressEnd = request.range(of: #"\b(?:текст|text)\b|[«“"\n]"#, options: [.regularExpression, .caseInsensitive])
+        let address = request[..<(addressEnd?.lowerBound ?? request.endIndex)]
+        if let match = address.range(of: #"\b(?:чат\w*|групп\w*|канал\w*|chat|group|channel|telegram|телеграм\w*|тг)\s+ID\s*[:=]?\s*-?\d+\b"#,
+                                     options: [.regularExpression, .caseInsensitive]),
+           let id = address[match].range(of: #"-?\d+"#, options: .regularExpression) {
+            return try resolve(String(address[id]), among: allowed)
+        }
         let matches = mentioned(in: request, among: allowed)
         if matches.count == 1 { return matches[0] }
         guard !matches.isEmpty else { return nil }

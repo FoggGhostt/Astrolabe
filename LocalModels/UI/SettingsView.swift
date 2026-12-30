@@ -56,8 +56,8 @@ struct SettingsView: View {
                 .modifier(KonturPanel())
                 .accessibilityIdentifier("confirmTelegramSend")
             Text(tools.confirmTelegramSend
-                 ? "Перед отправкой вы проверяете получателя и текст сообщения."
-                 : "По вашему запросу агент отправляет сообщения сразу, без предварительного просмотра.")
+                 ? "В чате и «Командах» вы подтверждаете получателя и текст перед отправкой."
+                 : "В чате и «Командах» агент отправляет сообщения сразу по вашему запросу.")
                 .font(.subheadline)
                 .foregroundStyle(KonturTheme.muted)
                 .padding(.horizontal, 3)

@@ -47,7 +47,7 @@ struct InstalledModelQuery: EntityStringQuery {
 struct AskModelIntent: AppIntent, ProgressReportingIntent {
     static let title: LocalizedStringResource = "Спросить локальную модель"
     static let description = IntentDescription(
-        "Передаёт текст установленной модели и возвращает её ответ."
+        "Передаёт текст установленной модели и возвращает её ответ. По явному запросу читает или отправляет сообщения в разрешённых чатах Telegram."
     )
     static let openAppWhenRun = true
 
@@ -75,18 +75,28 @@ struct AskModelIntent: AppIntent, ProgressReportingIntent {
         let answer: String
         if #available(iOS 27.0, *) {
             answer = try await performBackgroundTask {
-                try await Self.response(for: text, at: url, useGPU: false)
+                try await response(for: text, at: url, useGPU: false)
             }
         } else if #available(iOS 26.0, *) {
-            answer = try await Self.response(for: text, at: url, useGPU: false)
+            answer = try await response(for: text, at: url, useGPU: false)
         } else {
-            answer = try await Self.response(for: text, at: url, useGPU: true)
+            answer = try await response(for: text, at: url, useGPU: true)
         }
         return .result(value: answer, view: await ShortcutAnswerView.prepared(text: answer))
     }
 
-    private static func response(for text: String, at url: URL, useGPU: Bool) async throws -> String {
-        let messages = try await ChatToolRunner.telegramReply(modelURL: url, request: text, useGPU: useGPU)
+    private func response(for text: String, at url: URL, useGPU: Bool) async throws -> String {
+        let reply = try await ChatToolRunner.telegramReply(modelURL: url, request: text, useGPU: useGPU) { draft in
+            let recipient = "\(draft.chat.displayName) · ID \(draft.chat.id)"
+            let body = draft.parts.joined(separator: "\n\n")
+            try await requestConfirmation(actionName: .send, dialog: "Отправить в Telegram?\n\(recipient)\n\n\(body)")
+            return true
+        }
+        let messages: [LlamaMessage]
+        switch reply {
+        case .sent(let status): return status
+        case .generate(let input): messages = input
+        }
         var answer = ""
         for try await delta in LlamaRuntime.shared.generate(
             modelURL: url,
