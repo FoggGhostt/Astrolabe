@@ -1,3 +1,4 @@
+import QuickLook
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
@@ -47,9 +48,17 @@ struct AssistantMessageView: View, Equatable {
                     ReasoningPanel(text: thought, isGenerating: false)
                 }
                 if let artifact = activity.artifact {
-                    pdfCard(artifact)
+                    DocumentCard(
+                        name: artifact.name, detail: KonturTheme.sizeLabel(artifact.byteCount),
+                        isPDF: true, shareItem: GeneratedPDFShare(attachment: artifact)
+                    ) {
+                        previewAttachment(artifact)
+                    }
                 }
-                if activity.tool == .writeSkill {
+                if let name = activity.savedFileName {
+                    toolStatus(activity)
+                    SavedFileCard(name: name)
+                } else if activity.tool == .writeSkill {
                     toolStatus(activity)
                     if let skill = activity.createdSkill {
                         skillCard(skill)
@@ -110,6 +119,7 @@ struct AssistantMessageView: View, Equatable {
             } else if !isGenerating && message.reachedContextLimit != true &&
                         message.toolActivity?.searchURL == nil &&
                         message.toolActivity?.artifact == nil &&
+                        message.toolActivity?.savedFileName == nil &&
                         message.toolActivity?.createdSkill == nil &&
                         !(message.toolActivity?.tool == .telegram && message.toolActivity?.progress != nil) &&
                         message.toolActivity?.status != .failed && message.toolActivity?.status != .cancelled {
@@ -197,42 +207,6 @@ struct AssistantMessageView: View, Equatable {
         }
     }
 
-    private func pdfCard(_ attachment: ChatAttachment) -> some View {
-        HStack(spacing: 0) {
-            Button {
-                previewAttachment(attachment)
-            } label: {
-                HStack(spacing: 9) {
-                    Image(systemName: "doc.richtext")
-                        .foregroundStyle(KonturTheme.accent)
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(attachment.name)
-                            .font(.subheadline.weight(.semibold))
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                        Text(KonturTheme.sizeLabel(attachment.byteCount))
-                            .font(.caption)
-                            .foregroundStyle(KonturTheme.muted)
-                    }
-                }
-                .padding(10)
-                .contentShape(Rectangle())
-            }
-            .accessibilityLabel("Открыть PDF: \(attachment.name)")
-            .accessibilityIdentifier("openGeneratedPDF")
-            ShareLink(item: GeneratedPDFShare(attachment: attachment), preview: SharePreview(attachment.name)) {
-                Image(systemName: "square.and.arrow.up")
-                    .frame(width: 44, height: 44)
-                    .foregroundStyle(KonturTheme.accent)
-                    .contentShape(Rectangle())
-            }
-            .accessibilityLabel("Поделиться PDF")
-            .accessibilityIdentifier("shareGeneratedPDF")
-        }
-        .buttonStyle(.plain)
-        .background(KonturTheme.raised, in: RoundedRectangle(cornerRadius: 12))
-    }
-
     private func googleSearchLink(_ url: URL) -> some View {
         let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "q" })?.value
         return Link(destination: url) {
@@ -309,9 +283,9 @@ struct AssistantMessageView: View, Equatable {
         let status: String = switch activity.status {
         case .running where activity.tool == .webSearch: "Ищу в Google…"
         case .running where activity.tool == .latexPDF: activity.progress ?? "Собираю PDF…"
-        case .running where activity.tool == .writeSkill: activity.progress ?? "Выполняется…"
+        case .running where activity.tool == .writeSkill || activity.tool == .writeFile: activity.progress ?? "Выполняется…"
         case .running: activity.sources?.isEmpty == false ? "Читаю ссылки…" : "Выполняется…"
-        case .completed where activity.tool == .telegram: activity.progress ?? "Готово"
+        case .completed where activity.tool == .telegram || activity.tool == .writeFile: activity.progress ?? "Готово"
         case .completed: "Готово"
         case .failed: "Ошибка"
         case .cancelled: "Отменено"
@@ -328,6 +302,90 @@ struct AssistantMessageView: View, Equatable {
         .font(.caption)
         .foregroundStyle(KonturTheme.muted)
         .accessibilityIdentifier("chatToolActivity")
+    }
+}
+
+private struct SavedFileCard: View {
+    let name: String
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var preview: URL?
+    @State private var unavailable = false
+
+    var body: some View {
+        Group {
+            if unavailable {
+                Label("Файл «\(name)» недоступен", systemImage: "doc.badge.ellipsis")
+                    .font(.subheadline)
+                    .foregroundStyle(KonturTheme.muted)
+            } else {
+                DocumentCard(
+                    name: name, detail: "На iPhone → Astrolabe → Файлы",
+                    isPDF: false, shareItem: SavedFileShare(name: name)
+                ) {
+                    preview = try? ChatFileStore.existingURL(name: name)
+                    unavailable = preview == nil
+                }
+            }
+        }
+        .quickLookPreview($preview)
+        .onChange(of: scenePhase, initial: true) { _, phase in
+            if phase == .active {
+                unavailable = (try? ChatFileStore.existingURL(name: name)) == nil
+            }
+        }
+    }
+}
+
+private struct SavedFileShare: Transferable {
+    let name: String
+
+    static var transferRepresentation: some TransferRepresentation {
+        FileRepresentation(exportedContentType: .data) { file in
+            SentTransferredFile(try ChatFileStore.existingURL(name: file.name))
+        }
+        .suggestedFileName { $0.name }
+    }
+}
+
+private struct DocumentCard<Item: Transferable>: View {
+    let name: String
+    let detail: String
+    let isPDF: Bool
+    let shareItem: Item
+    let open: () -> Void
+
+    var body: some View {
+        HStack(spacing: 0) {
+            Button(action: open) {
+                HStack(spacing: 9) {
+                    Image(systemName: isPDF ? "doc.richtext" : "doc.text")
+                        .foregroundStyle(KonturTheme.accent)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(name)
+                            .font(.subheadline.weight(.semibold))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Text(detail)
+                            .font(.caption)
+                            .foregroundStyle(KonturTheme.muted)
+                    }
+                }
+                .padding(10)
+                .contentShape(Rectangle())
+            }
+            .accessibilityLabel(isPDF ? "Открыть PDF: \(name)" : "Открыть файл: \(name)")
+            .accessibilityIdentifier(isPDF ? "openGeneratedPDF" : "openSavedFile")
+            ShareLink(item: shareItem, preview: SharePreview(name)) {
+                Image(systemName: "square.and.arrow.up")
+                    .frame(width: 44, height: 44)
+                    .foregroundStyle(KonturTheme.accent)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityLabel(isPDF ? "Поделиться PDF" : "Поделиться файлом")
+            .accessibilityIdentifier(isPDF ? "shareGeneratedPDF" : "shareSavedFile")
+        }
+        .buttonStyle(.plain)
+        .background(KonturTheme.raised, in: RoundedRectangle(cornerRadius: 12))
     }
 }
 

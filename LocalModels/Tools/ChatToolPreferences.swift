@@ -7,6 +7,7 @@ enum ChatTool: String, CaseIterable, Codable, Sendable {
     case fetchURL = "fetch_url"
     case latexPDF = "latex_pdf"
     case writeSkill = "write_skill"
+    case writeFile = "write_file"
     case telegram
 
     var title: String {
@@ -16,6 +17,7 @@ enum ChatTool: String, CaseIterable, Codable, Sendable {
         case .fetchURL: "Чтение веб-страницы"
         case .latexPDF: "PDF из LaTeX"
         case .writeSkill: "Написание скилла"
+        case .writeFile: "Запись в файл"
         case .telegram: "Telegram"
         }
     }
@@ -32,6 +34,8 @@ enum ChatTool: String, CaseIterable, Codable, Sendable {
             "Собирает PDF из вставленного LaTeX или файла .tex и его ресурсов на iPhone. Используй, когда пользователь просит создать PDF. Для готового вложения укажи его точное имя в main_file. Для готового LaTeX в UTF-8 передай source. Если документ нужно написать по запросу, укажи null для source и main_file. Движок по умолчанию — pdfLaTeX; передавай engine: null, если пользователь явно не указал движок."
         case .writeSkill:
             "Создаёт локальный скилл по запросу пользователя и сохраняет его в библиотеке скиллов. Передай уникальное имя name без @, название title, краткое описание description и инструкции для модели в instructions."
+        case .writeFile:
+            "По просьбе пользователя сохрани готовый текст в папке Astrolabe на iPhone. Передай имя файла с расширением без пути в name и полный текст без обрамления в content. Для нового файла выбери action: create. Для дополнения указанного пользователем файла выбери action: append и передай только добавляемый текст, включая нужные переносы строк."
         case .telegram:
             "Взаимодействие с Telegram"
         }

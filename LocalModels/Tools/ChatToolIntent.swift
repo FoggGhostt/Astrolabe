@@ -33,6 +33,19 @@ struct TelegramToolRequest: Decodable {
 }
 
 enum ChatToolIntent {
+    static func requestsFileAppend(_ request: String) -> Bool {
+        UserRequest(request).fileAction == .append
+    }
+
+    static func requestedFileName(in request: String) -> String? {
+        let prose = UserRequest(request).prose
+        let pattern = #"[«„“"\x60][^»”"\x60\n]+\.\w{1,12}[»”"\x60]|(?<![\w./\\-])[\w-]+(?:\.[\w-]+)*\.\w{1,12}(?![\w/\\-]|\.\w)"#
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.matches(in: prose, range: NSRange(prose.startIndex..., in: prose)).last,
+              let range = Range(match.range, in: prose) else { return nil }
+        return prose[range].trimmingCharacters(in: CharacterSet(charactersIn: "«»„“”\"\u{60}"))
+    }
+
     static func requestsTelegramSend(_ request: String) -> Bool {
         let current = UserRequest(request)
         return current.requestsTelegramSend
@@ -90,6 +103,11 @@ enum ChatToolIntent {
         if current.mandatesWebSearch { required.insert(.webSearch) }
         if !current.urls.isEmpty && current.mandatesFetch { required.insert(.fetchURL) }
         if current.explicitlyRequests(.telegram) { required.insert(.telegram) }
+        let writesFile = current.fileAction != nil
+        if writesFile {
+            required.insert(.writeFile)
+            if !current.urls.isEmpty && current.requestsPage { required.insert(.fetchURL) }
+        }
         if current.requestsLaTeXPDF(hasSource: false) { required.insert(.latexPDF) }
         // A selected skill can ask for more than one tool. An explicit user choice
         // takes precedence over a skill that asks for a different action.
@@ -107,6 +125,7 @@ enum ChatToolIntent {
             case .fetchURL:
                 return !current.blocksReading && (!current.urls.isEmpty || required.contains(.fetchURL) || canSearch)
             case .telegram: return !current.blocksTelegram && required.contains(.telegram)
+            case .writeFile: return required.contains(.writeFile) && writesFile
             case .latexPDF: return !current.deniesLaTeXPDF && !current.requestsTextOnly && required.contains(.latexPDF)
             case .writeSkill: return false
             }
@@ -139,9 +158,13 @@ enum ChatToolIntent {
         let explicitlyRequested = ChatTool.allCases.filter {
             $0 != .latexPDF && $0 != .writeSkill && current.explicitlyRequests($0)
         }
+        if explicitlyRequested.contains(.writeFile), !enabled.contains(.writeFile) {
+            return .unavailable(.writeFile)
+        }
         if explicitlyRequested.contains(.telegram) {
             return enabled.contains(.telegram) ? .require(.telegram) : .unavailable(.telegram)
         }
+        if explicitlyRequested.contains(.writeFile) { return .require(.writeFile) }
         if explicitlyRequested.allSatisfy({ $0 == .webSearch }), let query = current.directSearchQuery {
             return enabled.contains(.webSearch) ? .search(query) : .unavailable(.webSearch)
         }
@@ -224,15 +247,16 @@ enum ChatToolIntent {
             case .fetchURL: canReadSuppliedAddress
             case .webSearch: canOfferSearch
             case .latexPDF: pdfRequest.canOfferLaTeXPDF
-            case .writeSkill, .telegram: false
+            case .writeSkill, .telegram, .writeFile: false
             }
         })
     }
 
+    private static let fencedCode = try? NSRegularExpression(
+        pattern: #"(?m)^[ \t]*(\x60{3,}|~{3,})[^\r\n]*\r?\n[\s\S]*?^[ \t]*\1[ \t]*(?=\r?$)"#
+    )
+
     private struct SkillInvocation {
-        private static let fencedCode = try? NSRegularExpression(
-            pattern: #"(?m)^[ \t]*(\x60{3,}|~{3,})[^\r\n]*\r?\n[\s\S]*?^[ \t]*\1[ \t]*(?=\r?$)"#
-        )
         let task: String
         let skills: [ChatSkill]
 
@@ -243,7 +267,7 @@ enum ChatToolIntent {
                 return
             }
             let links = WebPageNavigation.httpsLinks(in: request).map { NSRange($0.range, in: request) }
-            let code = Self.fencedCode?.matches(in: request, range: NSRange(request.startIndex..., in: request)).map(\.range) ?? []
+            let code = fencedCode?.matches(in: request, range: NSRange(request.startIndex..., in: request)).map(\.range) ?? []
             let mentions = SkillMentions.matches(in: request, skills: snapshots).filter { mention in
                 !(links + code).contains { NSIntersectionRange($0, mention.range).length > 0 }
             }
@@ -461,6 +485,47 @@ enum ChatToolIntent {
             matches(#"\b(?:без\s+(?:использования\s+)?(?:(?:каких-либо|любых|внешних)\s+)?инструмент\w*|не\s+(?:(?:надо|нужно)\s+)?(?:используй\w*|использовать|вызови\w*|запускай\w*)\s+(?:(?:никакие|никаких|внешние)\s+)?инструмент\w*|without\s+(?:using\s+)?(?:any\s+|external\s+)?tools|(?:do\s+not|don['’]t)\s+(?:use|call|run)\s+(?:any\s+|external\s+)?tools|no\s+tools)\b"#)
         }
 
+        enum FileAction { case create, append }
+
+        // Only the current user's own command can authorize a write. Ignore quoted
+        // examples, code and URLs, but retain quoted filenames such as «план.md».
+        var fileAction: FileAction? {
+            guard !blocksAllTools, !describesToolRatherThanUsingIt else { return nil }
+            let text = fencedCode?.stringByReplacingMatches(
+                in: prose, range: NSRange(prose.startIndex..., in: prose), withTemplate: " "
+            ) ?? prose
+            let command = text.replacingOccurrences(
+                of: #"[«„“"\x60][^»”"\x60\n]*\.\w{1,12}[»”"\x60]"#,
+                with: " файл ", options: .regularExpression
+            ).replacingOccurrences(
+                of: #"(?m)^\s*>[^\n]*|[«„“"\x60](?!write_file[»”"\x60])[^»”"\x60\n]*[»”"\x60]"#,
+                with: " ", options: .regularExpression
+            )
+            func matchesCommand(_ pattern: String) -> Bool {
+                command.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil
+            }
+            guard !matchesCommand(#"^\s*(?:как|почему|how|why)\b|\b(?:не\s+(?:(?:надо|нужно)\s+)?(?:сохраня\w*|сохрани\w*|запис\w*|запиш\w*|пиши\w*|допиш\w*|добавля\w*|создава\w*|создай\w*)|без\s+(?:сохранени\w*|записи|файл\w*)|(?:не\s+используй\w*|без)\s+write_file|(?:do\s+not|don['’]t|never)\s+(?:save|write|append|create|use\s+write_file)|without\s+(?:saving|writing)|no\s+files?)\b"#) else {
+                return nil
+            }
+            let start = #"(?:^|[.!?;,\n]|\b(?:и|затем|потом|and|then)\b)\s*(?:(?:@[\w-]+|пожалуйста|please|можешь|можете|прошу|нужно|could\s+you|can\s+you)\s*,?\s*)*"#
+            let file = #"(?:файл\w*|files?|\w[\w-]*\.\w{1,12})\b"#
+            let directObject = #"\s+(?:(?:мне|в|внутрь|новый|текстовый|an?|the|new|text|to|into)\s+)*"# + file
+            let target = #"[^\n!?;]{0,100}?\b(?:в|внутрь|к|как|to|into|as)\s+(?:(?:конец|the|end\s+of|новый|текстовый)\s+)*"# + file
+            let append = start + #"(?:допиш\w*|дописать|добавь\w*|добавить|append)\b"#
+            if matchesCommand(append + directObject) || matchesCommand(append + target) {
+                return .append
+            }
+            let save = start + #"(?:сохрани\w*|сохранить|запиш\w*|записать|save)\b"#
+            if matchesCommand(start + #"(?:вызови\w*|используй\w*|use|call)\s+[«„“"\x60]?write_file\b"#)
+                || matchesCommand(save + directObject) || matchesCommand(save + target)
+                || matchesCommand(save + #"[^\n!?;]{0,100}?\b(?:в\s+папк\w*\s+(?:приложени\w*|astrolabe)|на\s+(?:iphone|айфоне)|in\s+the\s+app\s+folder)\b"#)
+                || matchesCommand(start + #"(?:напиши\w*|пиши\w*|создай\w*|создать|сделай\w*|create|write|generate)\b"# + directObject)
+                || (!isAboutCode && matchesCommand(start + #"(?:напиши\w*|пиши\w*|сделай\w*|write|generate)\b"# + target)) {
+                return .create
+            }
+            return nil
+        }
+
         private var blocksNetwork: Bool {
             matches(#"\b(?:без\s+(?:интернет\w*|сетевых\s+запрос\w*|доступа\s+к\s+сет\w*)|не\s+(?:используй\w*|подключайся|выходи)\s+(?:в\s+)?(?:интернет\w*|сет\w*)|offline\s+only|without\s+(?:the\s+)?(?:internet|network)|(?:do\s+not|don['’]t)\s+(?:use|access)\s+(?:the\s+)?(?:internet|network|web))\b"#)
         }
@@ -605,6 +670,7 @@ enum ChatToolIntent {
             case .fetchURL: #"fetch_url|чтени[ея]\s+(?:веб[ -])?(?:страниц\w*|ссыл\w*)|получ(?:е)?ни[ея]\s+ссылк\w*"#
             case .latexPDF: #"latex_pdf"#
             case .writeSkill: #"write_skill"#
+            case .writeFile: #"write_file"#
             case .telegram: #"telegram|телеграм\w*|тг"#
             }
             let command = #"\b(?:use|call|run|execute|вызови\w*|используй\w*|запусти\w*|выбери\w*)\s+(?:the\s+)?[`"«]?(?:\#(names))\b"#
@@ -617,6 +683,8 @@ enum ChatToolIntent {
                 return !blocksLaTeXPDF && matches(command)
             case .writeSkill:
                 return requestsSkillCreation
+            case .writeFile:
+                return fileAction != nil
             case .telegram:
                 guard !blocksTelegram, !isAboutCode, !describesToolRatherThanUsingIt,
                       !matches(#"^\s*(?:как|почему|how|why)\b|\b(?:telegram\s+(?:api|bot)|бот\w*\s+(?:в\s+)?телеграм\w*)\b"#) else {

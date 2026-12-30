@@ -167,6 +167,9 @@ final class ChatStore: ObservableObject {
                     publication?.cancel()
                     publishReply(for: reply.id)
                     messages[last].record(activity)
+                    if activity.savedFileName != nil {
+                        saveCurrent()
+                    }
                     if activity.status == .completed, let skill = activity.createdSkill {
                         messages[last].text = "Готово. Скилл добавлен в «Скиллы». Теперь его можно вызвать через \(skill.mention)."
                     }
@@ -267,6 +270,9 @@ final class ChatStore: ObservableObject {
             }
             if text.isEmpty, let artifact = message.toolActivity?.artifact {
                 text = "Собран PDF-файл «\(artifact.name)»."
+            }
+            if text.isEmpty, let name = message.toolActivity?.savedFileName {
+                text = "Сохранён файл «\(name)» в папке Astrolabe."
             }
             if text.isEmpty, let skill = message.toolActivity?.createdSkill {
                 text = "Создан скилл «\(skill.title)» (\(skill.mention))."

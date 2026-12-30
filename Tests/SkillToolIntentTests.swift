@@ -78,6 +78,7 @@ struct SkillToolIntentTests {
         }
         try checkSkillToolRouting(enabled: enabled)
         try checkTelegramRouting(enabled: enabled)
+        try checkFileRouting(enabled: enabled)
         try checkNativeRouting(enabled: enabled)
         try checkTelegramDates()
         try checkTelegramRecipients()
@@ -142,6 +143,44 @@ struct SkillToolIntentTests {
         try expect(split.count == 3 && split.joined() == longWord, "Text without spaces should split safely")
     }
 
+    private static func checkFileRouting(enabled: [ChatTool]) throws {
+        let create = [
+            "Создай файл с планом", "Сохрани ответ в «план.md»", "Запиши в файл заметку",
+            "Напиши python-скрипт и сохрани в hello.py", "Напиши текст в файл", "Используй write_file",
+            "Save the summary as notes.txt", "Create a file", "Write to report.csv",
+            "Сохрани в папку приложения", "Сохрани ответ как «Мой план.md»", "Use `write_file`"
+        ]
+        let append = ["Допиши строку в notes.txt", "Добавь в файл «дневник.md» запись", "Append this to log.txt",
+                      "Добавь в конец отчёта.md раздел", "@report Допиши в файл отчет.md"]
+        try expect(ChatToolIntent.requestedFileName(in: "Сохрани в «Мой план.md»") == "Мой план.md",
+                   "Keep the complete quoted file name")
+        try expect(ChatToolIntent.requestedFileName(in: "Сохрани https://example.com в итог.txt.") == "итог.txt",
+                   "Ignore web addresses and trailing punctuation")
+        try expect(ChatToolIntent.requestedFileName(in: "Сохрани в файл") == nil, "Allow an automatic name")
+        for request in create + append {
+            guard case .require(.writeFile) = route(request, enabled: enabled),
+                  case .unavailable(.writeFile) = route(request, enabled: []) else {
+                throw TestFailure("Unexpected file routing: \(request)")
+            }
+            try expect(ChatToolIntent.requestsFileAppend(request) == append.contains(request),
+                       "Unexpected append permission: \(request)")
+        }
+        let skill = ChatSkill(name: "report", title: "Отчёт", description: "Итоги", instructions: "Сохрани в файл.")
+        for request in [
+            "Покажи как сохранить файл", "Напиши код для записи в файл", "Не сохраняй в файл",
+            "Добавь в ответ данные из файла", "Сохрани в файл, но не используй write_file",
+            "Создай файл без инструментов", "Напиши рассказ", "Переведи «Сохрани в файл»",
+            "Переведи «Сохрани в notes.md»", "Как создать файл?", "Write a script that saves a file",
+            "Do not append to notes.txt", "Объясни этот код\n~~~\ncreate a file\n~~~", "@report Сделай сводку"
+        ] {
+            let result = route(request, enabled: enabled, skills: [skill])
+            try expectFallback(result, excluding: [.writeFile])
+            let plan = ChatToolIntent.nativeTools(for: result, request: request, skills: [skill], enabled: enabled)
+            try expect(plan?.available.contains(.writeFile) != true, "Unrequested write permission: \(request)")
+            try expect(!ChatToolIntent.requestsFileAppend(request), "Unrequested append permission: \(request)")
+        }
+    }
+
     private static func checkNativeRouting(enabled: [ChatTool]) throws {
         func plan(_ request: String) -> (available: [ChatTool], required: Set<ChatTool>)? {
             ChatToolIntent.nativeTools(for: route(request, enabled: enabled), request: request,
@@ -149,6 +188,14 @@ struct SkillToolIntentTests {
         }
 
         let research = plan("Найди в интернете данные и посчитай в Python")
+        try expect(plan("Найди в интернете данные и сохрани в файл")?.required == [.webSearch, .writeFile],
+                   "Saving search results must require both tools")
+        try expect(plan("Прочитай https://example.com и сохрани сводку в summary.md")?.required == [.fetchURL, .writeFile],
+                   "Saving a page summary must require both tools")
+        try expect(plan("Прочитай Telegram и сохрани сводку в файл")?.required == [.telegram, .writeFile],
+                   "Saving Telegram history must require both tools")
+        try expect(plan("Посчитай в Python и запиши в results.csv")?.required == [.runPython, .writeFile],
+                   "Saving Python output must require both tools")
         try expect(research?.required == [.webSearch, .runPython], "Both explicit tools must run")
         try expect(research?.available.contains(.fetchURL) == true, "Search results must be readable")
         let privateChat = plan("Прочитай Telegram и посчитай в Python")

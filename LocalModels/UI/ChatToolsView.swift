@@ -101,6 +101,10 @@ struct ChatToolsView: View {
                 Text("Готовый скилл сразу появится в списке и станет доступен по @. Его можно открыть и отредактировать.")
                     .font(.caption)
                     .foregroundStyle(KonturTheme.muted)
+            } else if tool == .writeFile {
+                Text("В приложении «Файлы» откройте «На iPhone → Astrolabe → Файлы». По вашей просьбе модель создаст текстовый файл или допишет его. Лимит — 1 МБ на файл.\n\nПопробуйте «Сохрани план поездки в файл поездка.md».")
+                    .font(.caption)
+                    .foregroundStyle(KonturTheme.muted)
             }
         }
         .padding(14)
