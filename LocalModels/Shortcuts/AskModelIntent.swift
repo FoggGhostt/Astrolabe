@@ -86,10 +86,11 @@ struct AskModelIntent: AppIntent, ProgressReportingIntent {
     }
 
     private static func response(for text: String, at url: URL, useGPU: Bool) async throws -> String {
+        let messages = try await ChatToolRunner.telegramReply(modelURL: url, request: text, useGPU: useGPU)
         var answer = ""
         for try await delta in LlamaRuntime.shared.generate(
             modelURL: url,
-            messages: [LlamaMessage(role: "user", content: text)],
+            messages: messages,
             maxTokens: 192,
             useGPU: useGPU
         ) {

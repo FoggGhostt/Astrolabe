@@ -7,11 +7,13 @@ struct SettingsView: View {
     @AppStorage(ModelBadgePreferences.installedKey) private var installedBadges: ModelBadgeOptions = .all
     @AppStorage(ModelBadgePreferences.catalogKey) private var catalogBadges: ModelBadgeOptions = .all
     @State private var device = DeviceMemoryProfile.current
+    @ObservedObject private var tools = ChatToolPreferences.shared
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 22) {
                 reasoningSettings
+                telegramSettings
                 modelBadgeSettings
                 deviceSettings
                 appInformation
@@ -43,6 +45,22 @@ struct SettingsView: View {
                     .accessibilityIdentifier("collapseAfterReply")
             }
             .modifier(KonturPanel())
+        }
+    }
+
+    private var telegramSettings: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            sectionTitle("Telegram")
+            Toggle("Подтверждать отправку", isOn: $tools.confirmTelegramSend)
+                .padding(14)
+                .modifier(KonturPanel())
+                .accessibilityIdentifier("confirmTelegramSend")
+            Text(tools.confirmTelegramSend
+                 ? "Перед отправкой вы проверяете получателя и текст сообщения."
+                 : "По вашему запросу агент отправляет сообщения сразу, без предварительного просмотра.")
+                .font(.subheadline)
+                .foregroundStyle(KonturTheme.muted)
+                .padding(.horizontal, 3)
         }
     }
 

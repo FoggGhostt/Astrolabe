@@ -77,6 +77,11 @@ struct SkillToolIntentTests {
             throw TestFailure("Ordinary Google search no longer routes correctly")
         }
         try checkSkillToolRouting(enabled: enabled)
+        try checkTelegramRouting(enabled: enabled)
+        try checkNativeRouting(enabled: enabled)
+        try checkTelegramDates()
+        try checkTelegramRecipients()
+        try checkTelegramMessageParts()
         let photoQuestion = "Что изображено на фото?"
         let photoTurn = LlamaMessage(role: "user", content: photoQuestion)
         guard case .classify(let tools) = ChatToolIntent.route(
@@ -122,6 +127,126 @@ struct SkillToolIntentTests {
         } catch SkillLibraryError.invalidName {}
 
         print("SkillToolIntentTests passed (\(positive.count) creation cases, \(ordinary.count) ordinary cases, route and payload checks).")
+    }
+
+    private static func checkTelegramMessageParts() throws {
+        let paragraph = String(repeating: "История. ", count: 390) + "\n"
+        let body = paragraph + String(repeating: "👨‍👩‍👧‍👦", count: 520) + "Конец."
+        let parts = try TelegramMessageParts.split(body)
+        try expect(parts.count > 1 && parts.allSatisfy { $0.utf16.count <= 4096 }, "Oversized Telegram part")
+        try expect(parts.joined() == body && parts.first == paragraph, "Split lost text or broke a paragraph")
+        let exact = try TelegramMessageParts.split(String(repeating: "а", count: 4096))
+        try expect(exact.count == 1, "The exact Telegram limit should fit in one message")
+        let longWord = String(repeating: "а", count: 8193)
+        let split = try TelegramMessageParts.split(longWord)
+        try expect(split.count == 3 && split.joined() == longWord, "Text without spaces should split safely")
+    }
+
+    private static func checkNativeRouting(enabled: [ChatTool]) throws {
+        func plan(_ request: String) -> (available: [ChatTool], required: Set<ChatTool>)? {
+            ChatToolIntent.nativeTools(for: route(request, enabled: enabled), request: request,
+                                       skills: [], enabled: enabled)
+        }
+
+        let research = plan("Найди в интернете данные и посчитай в Python")
+        try expect(research?.required == [.webSearch, .runPython], "Both explicit tools must run")
+        try expect(research?.available.contains(.fetchURL) == true, "Search results must be readable")
+        let privateChat = plan("Прочитай Telegram и посчитай в Python")
+        try expect(privateChat?.required == [.telegram, .runPython], "Telegram and Python should work together")
+        try expect(privateChat?.available.contains(.webSearch) == false, "Unexpected network access after Telegram")
+        let restricted = plan("Погугли примеры, затем прочитай Telegram, но не используй Python")
+        try expect(restricted?.required == [.telegram, .webSearch], "Explicit search was lost")
+        try expect(restricted?.available.contains(.runPython) == false, "A blocked tool was offered")
+        try expect(plan("Ответь без инструментов") == nil, "A tool was offered against the user request")
+        try expect(!ChatToolIntent.requestsTelegramSend("Напиши сводку по сообщениям в Telegram"),
+                   "A summary must not authorize a send")
+        try expect(ChatToolIntent.telegramMessageCount(in: "Прочитай последние 206 сообщений в Telegram") == 206,
+                   "The requested count must be preserved")
+        try expect(ChatToolIntent.telegramMessageCount(in: "Прочитай сообщения за 27 декабря") == nil,
+                   "A date must not become a message count")
+    }
+
+    private static func checkTelegramDates() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 3 * 3600)!
+        let now = calendar.date(from: DateComponents(year: 2026, month: 12, day: 28, hour: 0, minute: 34))!
+        let start = calendar.date(from: DateComponents(year: 2026, month: 12, day: 27))!
+        for request in [
+            "Прочитай сообщения в телеграмме в группе 💀 за 27 число",
+            "Прочитай все сообщения за 27 декабря в группе 💀",
+            "Сообщения за 27.12.2026", "Вчера"
+        ] {
+            let day = TelegramDateRange.resolve(request, now: now, calendar: calendar)
+            try expect(day?.start == start && day?.end == calendar.startOfDay(for: now), "Wrong Telegram date: \(request)")
+        }
+        let january = calendar.date(from: DateComponents(year: 2027, month: 1, day: 2))!
+        let previous = TelegramDateRange.resolve("за 27 число", now: january, calendar: calendar)
+        try expect(previous?.start == start, "A day without month must resolve across a year boundary")
+        let morning = TelegramDateRange.resolve("за утро 27 декабря", now: now, calendar: calendar)
+        try expect(morning?.start == start && morning?.duration == 12 * 3600, "Morning request should end at local noon")
+        let today = TelegramDateRange.resolve("за сегодня", now: now, calendar: calendar)
+        try expect(today?.start == calendar.startOfDay(for: now), "Today should start at local midnight")
+        for request in ["Прочитай последние 27 сообщений", "за 31 февраля", "Покажи 20 сообщений в Telegram"] {
+            try expect(TelegramDateRange.resolve(request, now: now, calendar: calendar) == nil, "Invalid date: \(request)")
+        }
+    }
+
+    private static func checkTelegramRecipients() throws {
+        let contact = TelegramChat(id: 101, title: "Бюллетень", kind: .privateChat, archived: false,
+                                   folderIDs: [], isSavedMessages: false, photoID: nil, lastMessage: nil)
+        let group = TelegramChat(id: -202, title: "Бюллетень", kind: .group, archived: true,
+                                 folderIDs: [], isSavedMessages: false, photoID: nil, lastMessage: nil)
+        let prompt = "Отправь первый вариант в телеграмме контакту Бюллетень личный чат"
+        let qualified = try TelegramChat.resolve("Бюллетень личный чат", among: [contact, group], request: prompt)
+        try expect(qualified.id == contact.id, "The chat type was treated as part of the name")
+        let direct = try TelegramChat.recipient(in: prompt, among: [contact, group])
+        try expect(direct?.id == contact.id, "The explicit recipient should be resolved before drafting")
+        let recovered = try TelegramChat.resolve("личный чат", among: [contact], request: prompt)
+        try expect(recovered.id == contact.id, "The named contact was lost in the tool arguments")
+        let exact = try TelegramChat.resolve("«БЮЛЛЕТЕНЬ»", among: [contact])
+        try expect(exact.id == contact.id, "Quoted names should resolve")
+        let ambiguous = try? TelegramChat.resolve("Бюллетень", among: [contact, group])
+        try expect(ambiguous == nil, "A duplicate title cannot silently pick a chat")
+        let denied = try? TelegramChat.resolve("-202", among: [contact], request: prompt)
+        try expect(denied == nil, "An inaccessible ID should never fall back to another chat")
+    }
+
+    private static func checkTelegramRouting(enabled: [ChatTool]) throws {
+        try expect(ChatToolIntent.requestsTelegramSend("Отправь Анне сообщение в Telegram"), "Explicit send was blocked")
+        try expect(!ChatToolIntent.requestsTelegramSend("Прочитай Telegram, но не отправляй сообщения"), "Reading permitted a send")
+        for request in [
+            "Покажи чаты в Telegram", "Прочитай последние сообщения в телеграмме",
+            "Отправь в ТГ Анне «Привет»", "Read my Telegram messages", "Use telegram"
+        ] {
+            guard case .require(.telegram) = route(request, enabled: enabled),
+                  case .unavailable(.telegram) = route(request, enabled: [.webSearch]) else {
+                throw TestFailure("Unexpected Telegram routing: \(request)")
+            }
+        }
+        for request in ["Что такое Telegram?", "Как написать бота для Telegram?", "Не используй Telegram",
+                        "Прочитай сообщения в Telegram без инструментов", "Посмотри последние новости"] {
+            try expectFallback(route(request, enabled: enabled), excluding: [.telegram])
+        }
+        let skill = ChatSkill(name: "inbox", title: "Входящие", description: "Сводка", instructions: "Используй Telegram.")
+        guard case .require(.telegram) = route("@inbox Составь сводку", enabled: enabled, skills: [skill]) else {
+            throw TestFailure("Required Telegram tool was ignored")
+        }
+        try expectFallback(route("@inbox Без Telegram", enabled: enabled, skills: [skill]), excluding: [.telegram])
+        for payload in [
+            #"{"action":"list"}"#, #"{"action":"read","chat":"-100123","limit":10}"#,
+            #"{"action":"read","chat":"Группа","limit":500}"#, #"{"action":"read","chat":"Группа","limit":null}"#,
+            #"{"action":"send","chat":"Группа","text":"Привет"}"#
+        ] {
+            _ = try JSONDecoder().decode(TelegramToolRequest.self, from: Data(payload.utf8))
+        }
+        for payload in [
+            #"{"action":"delete","chat":"Группа"}"#, #"{"action":"read","chat":"","limit":5}"#,
+            #"{"action":"read","chat":"Группа","limit":0}"#, #"{"action":"send","chat":"Группа","text":" "}"#,
+            #"{"action":"list","text":"Сообщение"}"#
+        ] {
+            let result = try? JSONDecoder().decode(TelegramToolRequest.self, from: Data(payload.utf8))
+            try expect(result == nil, "Invalid Telegram call accepted: \(payload)")
+        }
     }
 
     private static func checkSkillToolRouting(enabled: [ChatTool]) throws {

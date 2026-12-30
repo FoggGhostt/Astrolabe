@@ -1,4 +1,7 @@
 /llama.xcframework/
+/TDLibFramework.xcframework/
+/.tdlib-version
+/.tdlib-build.*/
 /.llama-build-id
 /PyodideRuntime/
 /.pyodide-version

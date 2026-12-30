@@ -1,6 +1,58 @@
 import Foundation
 
+struct TelegramToolRequest: Decodable {
+    let action: String
+    let chat: String?
+    let text: String?
+    let limit: Int?
+
+    private enum CodingKeys: String, CodingKey {
+        case action, chat, text, limit
+    }
+
+    init(from decoder: any Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        action = try fields.decode(String.self, forKey: .action)
+        chat = try fields.decodeIfPresent(String.self, forKey: .chat)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        text = try fields.decodeIfPresent(String.self, forKey: .text)
+        limit = try fields.decodeIfPresent(Int.self, forKey: .limit)
+        let valid = switch action {
+        case "list":
+            chat == nil && text == nil && limit == nil
+        case "read":
+            chat?.isEmpty == false && text == nil && (limit.map { $0 > 0 } ?? true)
+        case "send":
+            chat?.isEmpty == false && text?.contains(where: { !$0.isWhitespace }) == true && limit == nil
+        default:
+            false
+        }
+        guard valid else {
+            throw DecodingError.dataCorruptedError(forKey: .action, in: fields, debugDescription: "Invalid Telegram request")
+        }
+    }
+}
+
 enum ChatToolIntent {
+    static func requestsTelegramSend(_ request: String) -> Bool {
+        let current = UserRequest(request)
+        return current.requestsTelegramSend
+    }
+
+    static func telegramMessageCount(in request: String) -> Int? {
+        let pattern = #"(?<!\d)\d+(?=\s+(?:последн\w*\s+|нов\w*\s+)?(?:сообщени\w*|messages?\b))"#
+        guard let range = request.range(of: pattern, options: [.regularExpression, .caseInsensitive]),
+              let value = Int(request[range]), value > 0 else { return nil }
+        return value
+    }
+
+    static func requestsTelegramHistory(_ request: String) -> Bool {
+        let current = UserRequest(request)
+        return current.prose.range(
+            of: #"\b(?:прочита\w*|прочти\w*|почитай\w*|читай\w*|перескажи\w*|суммаризируй\w*|read|summari[sz]e)\b"#,
+            options: [.regularExpression, .caseInsensitive]
+        ) != nil
+    }
+
     enum Route {
         case classify([ChatTool])
         case require(ChatTool)
@@ -11,6 +63,56 @@ enum ChatToolIntent {
         case unavailable(ChatTool)
         case missingAddress
         case missingSearchQuery
+    }
+
+    // The single-tool router still owns the initial decision. A native conversation can
+    // also use complementary tools, subject to the same user and skill restrictions.
+    static func nativeTools(
+        for route: Route, request: String, skills: [ChatSkill], enabled: [ChatTool]
+    ) -> (available: [ChatTool], required: Set<ChatTool>)? {
+        let invocation = SkillInvocation(request: request, snapshots: skills)
+        let current = UserRequest(invocation.task)
+        let rules = SkillToolRequirements(skills: invocation.skills, hasURL: !current.urls.isEmpty)
+        guard !current.blocksAllTools else { return nil }
+        var required: Set<ChatTool> = []
+        switch route {
+        case .require(let tool): required.insert(tool)
+        case .search: required.insert(.webSearch)
+        case .read: required.insert(.fetchURL)
+        case .latexPDF: required.insert(.latexPDF)
+        case .classify(let candidates):
+            guard !candidates.isEmpty else { return nil }
+            required.formUnion(candidates.filter(current.explicitlyRequests))
+        case .writeSkill, .unavailable, .missingAddress, .missingSearchQuery:
+            return nil
+        }
+        if current.mandatesPython { required.insert(.runPython) }
+        if current.mandatesWebSearch { required.insert(.webSearch) }
+        if !current.urls.isEmpty && current.mandatesFetch { required.insert(.fetchURL) }
+        if current.explicitlyRequests(.telegram) { required.insert(.telegram) }
+        if current.requestsLaTeXPDF(hasSource: false) { required.insert(.latexPDF) }
+        // A selected skill can ask for more than one tool. An explicit user choice
+        // takes precedence over a skill that asks for a different action.
+        if required.isEmpty || !required.isDisjoint(with: rules.required) {
+            required.formUnion(rules.required.subtracting(rules.blocked))
+        }
+        let canSearch = enabled.contains(.webSearch) && !current.blocksSearch
+            && (!rules.blocked.contains(.webSearch) || current.explicitlyRequests(.webSearch))
+            && (!required.contains(.telegram) || required.contains(.webSearch))
+        let available = enabled.filter { tool in
+            guard !rules.blocked.contains(tool) || current.explicitlyRequests(tool) else { return false }
+            switch tool {
+            case .runPython: return !current.blocksPython
+            case .webSearch: return canSearch
+            case .fetchURL:
+                return !current.blocksReading && (!current.urls.isEmpty || required.contains(.fetchURL) || canSearch)
+            case .telegram: return !current.blocksTelegram && required.contains(.telegram)
+            case .latexPDF: return !current.deniesLaTeXPDF && !current.requestsTextOnly && required.contains(.latexPDF)
+            case .writeSkill: return false
+            }
+        }
+        guard !available.isEmpty, required.isSubset(of: available) else { return nil }
+        return (available, required)
     }
 
     static func route(
@@ -36,6 +138,9 @@ enum ChatToolIntent {
         }
         let explicitlyRequested = ChatTool.allCases.filter {
             $0 != .latexPDF && $0 != .writeSkill && current.explicitlyRequests($0)
+        }
+        if explicitlyRequested.contains(.telegram) {
+            return enabled.contains(.telegram) ? .require(.telegram) : .unavailable(.telegram)
         }
         if explicitlyRequested.allSatisfy({ $0 == .webSearch }), let query = current.directSearchQuery {
             return enabled.contains(.webSearch) ? .search(query) : .unavailable(.webSearch)
@@ -99,6 +204,9 @@ enum ChatToolIntent {
                 }
                 return .missingAddress
             }
+            if required.contains(.telegram), !current.blocksTelegram {
+                return enabled.contains(.telegram) ? .require(.telegram) : .unavailable(.telegram)
+            }
             if required.contains(.runPython), !current.blocksPython {
                 return enabled.contains(.runPython) ? .require(.runPython) : .unavailable(.runPython)
             }
@@ -116,7 +224,7 @@ enum ChatToolIntent {
             case .fetchURL: canReadSuppliedAddress
             case .webSearch: canOfferSearch
             case .latexPDF: pdfRequest.canOfferLaTeXPDF
-            case .writeSkill: false
+            case .writeSkill, .telegram: false
             }
         })
     }
@@ -166,6 +274,7 @@ enum ChatToolIntent {
                     if instruction.blocksPython { blocked.insert(.runPython) }
                     if instruction.blocksSearch { blocked.insert(.webSearch) }
                     if instruction.blocksReading { blocked.insert(.fetchURL) }
+                    if instruction.blocksTelegram { blocked.insert(.telegram) }
                     if instruction.mandatesLaTeXPDF {
                         required.insert(.latexPDF)
                         texEngine = instruction.texEngine ?? texEngine
@@ -173,6 +282,7 @@ enum ChatToolIntent {
                     if instruction.mandatesPython { required.insert(.runPython) }
                     if instruction.mandatesWebSearch { required.insert(.webSearch) }
                     if instruction.mandatesFetch { required.insert(.fetchURL) }
+                    if instruction.explicitlyRequests(.telegram) { required.insert(.telegram) }
                 }
             }
         }
@@ -355,6 +465,24 @@ enum ChatToolIntent {
             matches(#"\b(?:без\s+(?:интернет\w*|сетевых\s+запрос\w*|доступа\s+к\s+сет\w*)|не\s+(?:используй\w*|подключайся|выходи)\s+(?:в\s+)?(?:интернет\w*|сет\w*)|offline\s+only|without\s+(?:the\s+)?(?:internet|network)|(?:do\s+not|don['’]t)\s+(?:use|access)\s+(?:the\s+)?(?:internet|network|web))\b"#)
         }
 
+        var blocksTelegram: Bool {
+            blocksAllTools || blocksNetwork || matches(#"\b(?:без|without|no|не\s+(?:используй\w*|использовать|вызови\w*|открывай\w*|запускай\w*)|(?:do\s+not|don['’]t)\s+(?:use|call|open))\s+(?:(?:инструмент|the)\s+)?(?:telegram|телеграм\w*|тг)\b"#)
+        }
+
+        var requestsTelegramSend: Bool {
+            guard !blocksTelegram, !matches(#"\b(?:не\s+(?:отправ\w*|пиши\w*|отвечай\w*|посылай\w*)|без\s+отправк\w*|(?:do\s+not|don['’]t)\s+(?:send|write|reply)|without\s+sending)\b"#) else {
+                return false
+            }
+            if matches(#"\b(?:отправь(?:те)?|отправить|отправляй(?:те)?|ответь(?:те)?|перешли(?:те)?|пошли(?:те)?|опубликуй(?:те)?|send|reply|post|publish)\b"#) {
+                return true
+            }
+            // A request to write a summary of a chat does not authorize sending it.
+            if matches(#"\b(?:напиши\w*|write)\s+(?:a\s+)?(?:сводк\w*|резюме|пересказ\w*|отч[её]т\w*|анализ\w*|summary|report|analysis)\b"#) {
+                return false
+            }
+            return matches(#"\b(?:напиши\w*|write)\b[^.!?\n]{0,80}\b(?:в\s+(?:telegram|телеграм\w*|тг|чат\w*|группу)|контакту|сообщени\w*|to\s+(?:the\s+)?(?:telegram|chat|group))\b"#)
+        }
+
         var blocksPython: Bool {
             blocksAllTools || matches(#"\b(?:не\s+(?:(?:надо|нужно|следует)\s+)?(?:используй\w*|вызови\w*|запускай\w*|запусти\w*|выполняй\w*|выполни\w*|использовать|запускать|выполнять)\s+(?:(?:инструмент|код(?:\s+на)?)\s+)?[`\"«]?(?:python|питон\w*|run_python)|без\s+[`\"«]?(?:python|питон\w*|run_python)|(?:do\s+not|don['’]t)\s+(?:use|call|run|execute)\s+[`\"«]?(?:python|run_python)|(?:without|no)\s+[`\"«]?(?:python|run_python))\b"#)
         }
@@ -477,6 +605,7 @@ enum ChatToolIntent {
             case .fetchURL: #"fetch_url|чтени[ея]\s+(?:веб[ -])?(?:страниц\w*|ссыл\w*)|получ(?:е)?ни[ея]\s+ссылк\w*"#
             case .latexPDF: #"latex_pdf"#
             case .writeSkill: #"write_skill"#
+            case .telegram: #"telegram|телеграм\w*|тг"#
             }
             let command = #"\b(?:use|call|run|execute|вызови\w*|используй\w*|запусти\w*|выбери\w*)\s+(?:the\s+)?[`"«]?(?:\#(names))\b"#
             switch tool {
@@ -488,6 +617,14 @@ enum ChatToolIntent {
                 return !blocksLaTeXPDF && matches(command)
             case .writeSkill:
                 return requestsSkillCreation
+            case .telegram:
+                guard !blocksTelegram, !isAboutCode, !describesToolRatherThanUsingIt,
+                      !matches(#"^\s*(?:как|почему|how|why)\b|\b(?:telegram\s+(?:api|bot)|бот\w*\s+(?:в\s+)?телеграм\w*)\b"#) else {
+                    return false
+                }
+                if matches(command) { return true }
+                guard matches(#"\b(?:telegram|телеграм\w*|тг)\b"#) else { return false }
+                return requestsTelegramSend || matches(#"\b(?:прочита\w*|прочти\w*|читай\w*|почитай\w*|покажи\w*|открой\w*|проверь\w*|посмотри\w*|найди\w*|перескажи\w*|суммаризируй\w*|пришли\w*|получи\w*|прочесть|read|list|show|check|fetch|summari[sz]e)\b|\b(?:что|кто)\s+(?:нового|написал\w*|в\s+(?:тг|телеграм\w*|telegram))\b"#)
             case .webSearch:
                 return !blocksSearch && (matches(command) || matches(
                     #"\b(?:найди\w*|поищи\w*|посмотри\w*|открой\w*|search|find|look\s+up)\s+[^.!?\n]*?\b(?:в|через|on|with|using|via)\s+(?:google|гугл\w*)\b|^\s*(?:погугли\b|google\s+)"#

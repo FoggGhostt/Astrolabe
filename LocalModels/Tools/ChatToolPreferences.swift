@@ -7,6 +7,7 @@ enum ChatTool: String, CaseIterable, Codable, Sendable {
     case fetchURL = "fetch_url"
     case latexPDF = "latex_pdf"
     case writeSkill = "write_skill"
+    case telegram
 
     var title: String {
         switch self {
@@ -15,6 +16,7 @@ enum ChatTool: String, CaseIterable, Codable, Sendable {
         case .fetchURL: "Чтение веб-страницы"
         case .latexPDF: "PDF из LaTeX"
         case .writeSkill: "Написание скилла"
+        case .telegram: "Telegram"
         }
     }
 
@@ -30,6 +32,8 @@ enum ChatTool: String, CaseIterable, Codable, Sendable {
             "Собирает PDF из вставленного LaTeX или файла .tex и его ресурсов на iPhone. Используй, когда пользователь просит создать PDF. Для готового вложения укажи его точное имя в main_file. Для готового LaTeX в UTF-8 передай source. Если документ нужно написать по запросу, укажи null для source и main_file. Движок по умолчанию — pdfLaTeX; передавай engine: null, если пользователь явно не указал движок."
         case .writeSkill:
             "Создаёт локальный скилл по запросу пользователя и сохраняет его в библиотеке скиллов. Передай уникальное имя name без @, название title, краткое описание description и инструкции для модели в instructions."
+        case .telegram:
+            "Взаимодействие с Telegram"
         }
     }
 }
@@ -40,14 +44,19 @@ final class ChatToolPreferences: ObservableObject {
 
     private static let enabledKey = "enabledChatTools"
     private static let descriptionsKey = "chatToolDescriptions"
+    private static let telegramConfirmationKey = "telegram.confirmBeforeSending"
 
     @Published private var enabled: Set<ChatTool>
     @Published private var descriptions: [String: String]
+    @Published var confirmTelegramSend: Bool {
+        didSet { defaults.set(confirmTelegramSend, forKey: Self.telegramConfirmationKey) }
+    }
 
     private let defaults: UserDefaults
 
     private init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
+        confirmTelegramSend = defaults.object(forKey: Self.telegramConfirmationKey) as? Bool ?? true
         enabled = Set((defaults.stringArray(forKey: Self.enabledKey) ?? []).compactMap(ChatTool.init(rawValue:)))
         descriptions = defaults.dictionary(forKey: Self.descriptionsKey) as? [String: String] ?? [:]
     }

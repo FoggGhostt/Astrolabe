@@ -7,6 +7,7 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		A10000000000000000000024 /* Vendor/TDLibFramework.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = A10000000000000000000023 /* Vendor/TDLibFramework.xcframework */; };
 		A10000000000000000000022 /* LaTeXRuntime in Resources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000021 /* LaTeXRuntime */; };
 		A10000000000000000000020 /* PyodideRuntime in Resources */ = {isa = PBXBuildFile; fileRef = A1000000000000000000001F /* PyodideRuntime */; };
 		A10000000000000000000019 /* Vendor/llama.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = A10000000000000000000018 /* Vendor/llama.xcframework */; };
@@ -14,6 +15,7 @@
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
+		A10000000000000000000023 /* Vendor/TDLibFramework.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; path = Vendor/TDLibFramework.xcframework; sourceTree = SOURCE_ROOT; };
 		A10000000000000000000021 /* LaTeXRuntime */ = {isa = PBXFileReference; lastKnownFileType = folder; name = LaTeXRuntime; path = Vendor/LaTeXRuntime; sourceTree = SOURCE_ROOT; };
 		A1000000000000000000001F /* PyodideRuntime */ = {isa = PBXFileReference; lastKnownFileType = folder; name = PyodideRuntime; path = Vendor/PyodideRuntime; sourceTree = SOURCE_ROOT; };
 		A10000000000000000000006 /* Kontur.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Kontur.app; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -33,6 +35,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				A10000000000000000000019 /* Vendor/llama.xcframework in Frameworks */,
+				A10000000000000000000024 /* Vendor/TDLibFramework.xcframework in Frameworks */,
 				A1000000000000000000001B /* SwiftMath in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -48,6 +51,7 @@
 				A10000000000000000000017 /* Config/App.xcconfig */,
 				A1000000000000000000001A /* Config/App.entitlements */,
 				A10000000000000000000018 /* Vendor/llama.xcframework */,
+				A10000000000000000000023 /* Vendor/TDLibFramework.xcframework */,
 				A1000000000000000000001F /* PyodideRuntime */,
 				A10000000000000000000021 /* LaTeXRuntime */,
 				A10000000000000000000004 /* Products */,

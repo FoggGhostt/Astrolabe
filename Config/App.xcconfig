@@ -1,4 +1,5 @@
 PRODUCT_NAME = Kontur
+OTHER_LDFLAGS = $(inherited) -lc++ -lz
 PRODUCT_BUNDLE_IDENTIFIER = dev.kontur.localmodels
 CURRENT_PROJECT_VERSION = 15
 MARKETING_VERSION = 1.0

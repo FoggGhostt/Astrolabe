@@ -14,18 +14,19 @@ struct ChatMessage: Codable, Equatable, Identifiable {
     var reachedContextLimit: Bool?
     var usedPhotoAnalysis: Bool?
     var toolActivity: ChatToolActivity?
+    private var priorActivities: [ChatToolActivity]?
     private let storedAttachments: [ChatAttachment]?
     private let storedSkills: [ChatSkill]?
 
     var attachments: [ChatAttachment] { storedAttachments ?? [] }
     var skills: [ChatSkill] { storedSkills ?? [] }
-    var fileReferences: [ChatAttachment] {
-        guard let artifact = toolActivity?.artifact else { return attachments }
-        return attachments + [artifact]
+    var toolActivities: [ChatToolActivity] {
+        (priorActivities ?? []) + [toolActivity].compactMap { $0 }
     }
+    var fileReferences: [ChatAttachment] { attachments + toolActivities.compactMap(\.artifact) }
 
     private enum CodingKeys: String, CodingKey {
-        case id, role, text, reasoning, reachedContextLimit, toolActivity, usedPhotoAnalysis
+        case id, role, text, reasoning, reachedContextLimit, toolActivity, priorActivities, usedPhotoAnalysis
         case storedAttachments = "attachments"
         case storedSkills = "skills"
     }
@@ -36,6 +37,21 @@ struct ChatMessage: Codable, Equatable, Identifiable {
         self.text = text
         storedAttachments = attachments.isEmpty ? nil : attachments
         storedSkills = skills.isEmpty ? nil : skills
+    }
+
+    mutating func record(_ activity: ChatToolActivity) {
+        var current = activity
+        if let previous = toolActivity, previous.status == .running, previous.tool == activity.tool {
+            current.precedingReasoning = previous.precedingReasoning
+        } else {
+            if let previous = toolActivity {
+                if priorActivities == nil { priorActivities = [] }
+                priorActivities?.append(previous)
+            }
+            current.precedingReasoning = reasoning
+            reasoning = nil
+        }
+        toolActivity = current
     }
 }
 
@@ -145,17 +161,31 @@ final class ChatStore: ObservableObject {
         generationID = reply.id
         generation = Task {
             do {
-                let replyInput = try await ChatToolRunner.prepareReply(
-                    modelURL: modelURL, messages: input, request: prompt, attachments: toolAttachments,
-                    currentAttachments: attachments, selectedSkills: selectedSkills
-                ) { activity in
-                    if generationID == reply.id, let last = messages.indices.last, messages[last].id == reply.id {
-                        messages[last].toolActivity = activity
-                        if activity.status == .completed, let skill = activity.createdSkill {
-                            messages[last].text = "Готово. Скилл добавлен в «Скиллы». Теперь его можно вызвать через \(skill.mention)."
-                        }
+                @MainActor func update(_ activity: ChatToolActivity) {
+                    guard generationID == reply.id, let last = messages.indices.last,
+                          messages[last].id == reply.id else { return }
+                    publication?.cancel()
+                    publishReply(for: reply.id)
+                    messages[last].record(activity)
+                    if activity.status == .completed, let skill = activity.createdSkill {
+                        messages[last].text = "Готово. Скилл добавлен в «Скиллы». Теперь его можно вызвать через \(skill.mention)."
                     }
                 }
+                if let modelURL, let plan = ChatToolRunner.nativePlan(
+                    modelURL: modelURL, messages: input, request: prompt, attachments: toolAttachments,
+                    currentAttachments: attachments, selectedSkills: selectedSkills
+                ), try await ChatToolLoop.run(
+                    modelURL: modelURL, messages: input, plan: plan, update: update,
+                    emit: { buffer($0, for: reply.id) }
+                ) {
+                    finish(reply.id, reachedEnd: true)
+                    return
+                }
+                try Task.checkCancellation()
+                let replyInput = try await ChatToolRunner.prepareReply(
+                    modelURL: modelURL, messages: input, request: prompt, attachments: toolAttachments,
+                    currentAttachments: attachments, selectedSkills: selectedSkills, update: update
+                )
                 try Task.checkCancellation()
                 guard let replyInput, let modelURL else {
                     finish(reply.id)

@@ -2,6 +2,9 @@ import SwiftUI
 
 struct ChatToolsView: View {
     @ObservedObject var preferences: ChatToolPreferences
+    @ObservedObject private var telegram = TelegramService.shared
+    @State private var showsTelegram = false
+    @State private var showsTelegramDetails = false
 
     var body: some View {
         ScrollView {
@@ -20,6 +23,12 @@ struct ChatToolsView: View {
         .modifier(KonturNavigationBar(title: "Инструменты"))
         .foregroundStyle(KonturTheme.text)
         .tint(KonturTheme.accent)
+        .fullScreenCover(isPresented: $showsTelegram) {
+            TelegramToolsView(service: telegram)
+        }
+        .sheet(isPresented: $showsTelegramDetails) {
+            TelegramDetailsView()
+        }
     }
 
     private func toolCard(_ tool: ChatTool) -> some View {
@@ -27,18 +36,31 @@ struct ChatToolsView: View {
         return VStack(alignment: .leading, spacing: 12) {
             Toggle(isOn: Binding(
                 get: { preferences.isEnabled(tool) },
-                set: { preferences.setEnabled($0, for: tool) }
+                set: { enabled in
+                    if tool == .telegram, enabled, telegram.access == nil {
+                        showsTelegram = true
+                    } else {
+                        preferences.setEnabled(enabled, for: tool)
+                    }
+                }
             )) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(tool.title)
-                        .font(.headline)
-                    Text(tool.rawValue)
-                        .font(.caption.monospaced())
-                        .foregroundStyle(KonturTheme.muted)
-                        .accessibilityHidden(true)
+                HStack(spacing: 12) {
+                    if tool == .telegram { TelegramIcon() }
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(tool.title)
+                            .font(.headline)
+                        Text(tool.rawValue)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(KonturTheme.muted)
+                            .accessibilityHidden(true)
+                    }
                 }
             }
             .accessibilityIdentifier("chatToolToggle-\(tool.rawValue)")
+
+            if tool == .telegram {
+                telegramSettings
+            }
 
             VStack(alignment: .leading, spacing: 8) {
                 Text("Описание для модели")
@@ -50,7 +72,7 @@ struct ChatToolsView: View {
                 ), axis: .vertical)
                 .font(.body)
                 .textFieldStyle(.plain)
-                .lineLimit(3...12)
+                .lineLimit((tool == .telegram ? 1 : 3)...12)
                 .padding(10)
                 .background(KonturTheme.raised, in: RoundedRectangle(cornerRadius: 12))
                 .accessibilityLabel("Описание для модели. \(tool.title)")
@@ -83,5 +105,48 @@ struct ChatToolsView: View {
         }
         .padding(14)
         .modifier(KonturPanel())
+    }
+
+    private var telegramSettings: some View {
+        VStack(spacing: 12) {
+            HStack {
+                Text("Чтение и отправка сообщений")
+                Spacer(minLength: 4)
+                Button("Подробнее") { showsTelegramDetails = true }
+                    .fontWeight(.semibold)
+            }
+            .font(.subheadline)
+            Button { showsTelegram = true } label: {
+                if telegram.access != nil || telegram.state == .ready {
+                    HStack(spacing: 12) {
+                        Circle().fill(KonturTheme.green).frame(width: 9, height: 9)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(telegram.account.isEmpty ? "Telegram" : telegram.account)
+                                .font(.subheadline.weight(.semibold))
+                            Text(telegramAccessSummary)
+                                .font(.caption)
+                                .foregroundStyle(KonturTheme.muted)
+                        }
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .foregroundStyle(KonturTheme.muted)
+                    }
+                    .padding(12)
+                    .background(KonturTheme.raised, in: RoundedRectangle(cornerRadius: 12))
+                } else {
+                    Text("Подключить Telegram")
+                        .modifier(TelegramButtonLabel())
+                }
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
+    private var telegramAccessSummary: String {
+        switch telegram.access {
+        case .all: "Полный доступ"
+        case .selected(let ids): "Выбрано чатов — \(ids.count)"
+        case nil: "Настроить доступ"
+        }
     }
 }

@@ -112,9 +112,16 @@ final class ModelLibrary: NSObject, ObservableObject, @preconcurrency URLSession
         let file = try FileHandle(forReadingFrom: url)
         defer { try? file.close() }
         var hash = SHA256()
-        while let data = try file.read(upToCount: 1 << 20), !data.isEmpty {
+        while true {
             try Task.checkCancellation()
-            hash.update(data: data)
+            // FileHandle can retain autoreleased buffers until the entire task ends.
+            // Drain each chunk before reading the next one, even for multi-GB models.
+            let hasData = try autoreleasepool {
+                guard let data = try file.read(upToCount: 1 << 20), !data.isEmpty else { return false }
+                hash.update(data: data)
+                return true
+            }
+            if !hasData { break }
         }
         let actual = hash.finalize().map { String(format: "%02x", $0) }.joined()
         guard actual == expected.lowercased() else { throw ModelLibraryError.checksumMismatch }

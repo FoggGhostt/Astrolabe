@@ -6,7 +6,8 @@ vendor="$root/Vendor"
 revision="499cfcc9dbe3fe36309d4e27e983775fda00f70f"
 archive_sha="9d6b2cdb21285709122c7f956fbfeba881f454bc6183b0b89614d74df50d94fc"
 sim_arch="$(uname -m)"
-build_id="${revision}-${sim_arch}-2"
+bridge_sha="$(cat "$root/Scripts/astrolabe-chat.h" "$root/Scripts/astrolabe-chat.cpp" | shasum -a 256 | awk '{ print $1 }')"
+build_id="${revision}-${sim_arch}-3-${bridge_sha}"
 
 if [[ -f "$vendor/llama.xcframework/Info.plist" && -f "$vendor/.llama-build-id" ]] &&
    [[ "$(cat "$vendor/.llama-build-id")" == "$build_id" ]]; then
@@ -38,6 +39,8 @@ if [[ "$actual_sha" != "$archive_sha" ]]; then
 fi
 mkdir -p "$work/src"
 tar -xzf "$archive" --strip-components=1 -C "$work/src"
+cp "$root/Scripts/astrolabe-chat."{h,cpp} "$work/src/common/"
+printf '\ntarget_sources(llama-common PRIVATE astrolabe-chat.cpp)\n' >> "$work/src/common/CMakeLists.txt"
 
 jobs="$(( $(sysctl -n hw.logicalcpu) / 2 ))"
 if [[ "$jobs" -lt 1 ]]; then jobs=1; fi
@@ -58,12 +61,12 @@ build_slice() {
         -DCMAKE_XCODE_ATTRIBUTE_SUPPORTED_PLATFORMS="$sdk" \
         -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED=NO \
         -DCMAKE_XCODE_ATTRIBUTE_DEBUG_INFORMATION_FORMAT=dwarf \
-        -DBUILD_SHARED_LIBS=OFF -DLLAMA_BUILD_COMMON=OFF -DLLAMA_BUILD_APP=OFF \
+        -DBUILD_SHARED_LIBS=OFF -DLLAMA_BUILD_COMMON=ON -DLLAMA_BUILD_APP=OFF \
         -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TOOLS=OFF \
         -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_MTMD=ON -DMTMD_VIDEO=OFF -DLLAMA_OPENSSL=OFF \
         -DGGML_NATIVE=OFF -DGGML_OPENMP=OFF -DGGML_BLAS=OFF -DGGML_CCACHE=OFF \
         -DGGML_METAL="$metal" -DGGML_METAL_EMBED_LIBRARY=ON -DGGML_METAL_TARGET_OS=ios
-    cmake --build "$build" --config Release --target mtmd -j "$jobs" -- -quiet
+    cmake --build "$build" --config Release --target mtmd llama-common -j "$jobs" -- -quiet
 
     mkdir -p "$framework/Headers" "$framework/Modules"
     while IFS= read -r -d '' library; do
@@ -71,6 +74,7 @@ build_slice() {
     done < <(find "$build" -name 'lib*.a' -print0)
     xcrun libtool -static -o "$framework/llama" "${libraries[@]}"
     cp "$work/src/include/llama.h" "$framework/Headers/"
+    cp "$work/src/common/astrolabe-chat.h" "$framework/Headers/"
     cp "$work/src/tools/mtmd/"{mtmd.h,mtmd-helper.h} "$framework/Headers/"
     for header in ggml.h ggml-cpu.h ggml-backend.h ggml-opt.h ggml-alloc.h gguf.h; do
         cp "$work/src/ggml/include/$header" "$framework/Headers/"
@@ -78,6 +82,7 @@ build_slice() {
     cat > "$framework/Modules/module.modulemap" <<'MODULE'
 framework module llama {
     umbrella header "llama.h"
+    header "astrolabe-chat.h"
     header "mtmd.h"
     header "mtmd-helper.h"
     export *

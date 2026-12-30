@@ -10,19 +10,21 @@ struct LlamaMessage: Sendable {
         let isToolResult: Bool
         let wasTruncated: Bool
         let usesFullContext: Bool
+        let requiresCompleteText: Bool
         let imageURL: URL?
         let projectorURL: URL?
 
         init(
             name: String, text: String?, isToolResult: Bool = false,
             wasTruncated: Bool = false, usesFullContext: Bool = false,
-            imageURL: URL? = nil, projectorURL: URL? = nil
+            requiresCompleteText: Bool = false, imageURL: URL? = nil, projectorURL: URL? = nil
         ) {
             self.name = name
             self.text = text
             self.isToolResult = isToolResult
             self.wasTruncated = wasTruncated
             self.usesFullContext = usesFullContext
+            self.requiresCompleteText = requiresCompleteText
             self.imageURL = imageURL
             self.projectorURL = projectorURL
         }
@@ -52,6 +54,8 @@ enum LlamaError: LocalizedError {
     case contextCreation
     case contextUnavailable(Int)
     case promptTooLong
+    case toolContextLimit
+    case telegramHistoryTooLong
     case invalidPrompt
     case generationFailed
     case imageUnavailable
@@ -74,6 +78,10 @@ enum LlamaError: LocalizedError {
             "Не удалось создать контекст модели на \(tokens) токенов. Попробуйте модель с меньшим контекстом."
         case .promptTooLong:
             "Запрос не помещается в контекст модели. Попробуйте сократить текст."
+        case .toolContextLimit:
+            "Модель исчерпала контекст при подготовке вызова инструмента. Сократите запрос или выберите модель с большим контекстом."
+        case .telegramHistoryTooLong:
+            "Вся переписка не помещается в контекст модели. Укажите более короткий период или выберите модель с большим контекстом."
         case .invalidPrompt:
             "Введите текст запроса."
         case .generationFailed:
@@ -120,7 +128,7 @@ final class LlamaRuntime: @unchecked Sendable {
         useGPU: Bool = true
     ) -> AsyncThrowingStream<String, Error> {
         stream(modelURL: modelURL, messages: messages, maxTokens: maxTokens, useGPU: useGPU, enableReasoning: false) {
-            if case let .answer(text) = $0 { return text }
+            if case let .delta(.answer(text)) = $0 { return text }
             return nil
         }
     }
@@ -131,26 +139,41 @@ final class LlamaRuntime: @unchecked Sendable {
         useGPU: Bool = true,
         enableReasoning: Bool = true
     ) -> AsyncThrowingStream<LlamaDelta, Error> {
-        stream(modelURL: modelURL, messages: messages, maxTokens: nil, useGPU: useGPU, enableReasoning: enableReasoning) { $0 }
+        stream(modelURL: modelURL, messages: messages, maxTokens: nil, useGPU: useGPU, enableReasoning: enableReasoning) {
+            if case let .delta(delta) = $0 { return delta }
+            return nil
+        }
+    }
+
+    func generateTurn(
+        modelURL: URL, messages: [LlamaMessage], chat: LlamaChatRequest
+    ) -> AsyncThrowingStream<LlamaChatEvent, Error> {
+        stream(modelURL: modelURL, messages: messages, maxTokens: nil, useGPU: true,
+               enableReasoning: true, chat: chat) { $0 }
     }
 
     func generateToolRequest(
         modelURL: URL,
         message: LlamaMessage,
-        grammar: String,
-        maxTokens: Int = 1152
+        grammar: String?,
+        maxTokens: Int? = nil,
+        useGPU: Bool = true
     ) async throws -> String {
         let output = stream(
-            modelURL: modelURL, messages: [message], maxTokens: maxTokens, useGPU: true,
+            modelURL: modelURL, messages: [message], maxTokens: maxTokens, useGPU: useGPU,
             enableReasoning: false, grammar: grammar
-        ) { delta -> String? in
-            if case let .answer(text) = delta { return text }
+        ) { event -> LlamaDelta? in
+            if case let .delta(delta) = event { return delta }
             return nil
         }
         var result = ""
-        for try await text in output {
+        for try await delta in output {
             try Task.checkCancellation()
-            result += text
+            switch delta {
+            case .answer(let text): result += text
+            case .reasoning: break
+            case .contextLimit: throw LlamaError.toolContextLimit
+            }
         }
         try Task.checkCancellation()
         return result
@@ -163,7 +186,8 @@ final class LlamaRuntime: @unchecked Sendable {
         useGPU: Bool,
         enableReasoning: Bool,
         grammar: String? = nil,
-        map: @escaping @Sendable (LlamaDelta) -> Output?
+        chat: LlamaChatRequest? = nil,
+        map: @escaping @Sendable (LlamaChatEvent) -> Output?
     ) -> AsyncThrowingStream<Output, Error> {
         let cancellation = GenerationCancellation()
         return AsyncThrowingStream { continuation in
@@ -179,13 +203,16 @@ final class LlamaRuntime: @unchecked Sendable {
                         maxTokens: maxTokens,
                         useGPU: useGPU,
                         enableReasoning: enableReasoning,
-                        grammar: grammar,
+                        grammar: grammar, chat: chat,
                         cancellation: cancellation
-                    ) { delta in
-                        if let output = map(delta), case .terminated = continuation.yield(output) {
+                    ) { event in
+                        if let output = map(event), case .terminated = continuation.yield(output) {
                             cancellation.cancel()
                         }
                     }
+                    continuation.finish()
+                } catch is UnsupportedChatTemplate {
+                    if let output = map(.unsupported) { continuation.yield(output) }
                     continuation.finish()
                 } catch {
                     continuation.finish(throwing: error)
@@ -201,8 +228,9 @@ final class LlamaRuntime: @unchecked Sendable {
         useGPU: Bool,
         enableReasoning: Bool,
         grammar: String?,
+        chat: LlamaChatRequest?,
         cancellation: GenerationCancellation,
-        emit: (LlamaDelta) -> Void
+        emit: (LlamaChatEvent) -> Void
     ) throws {
         guard messages.contains(where: {
             $0.role == "user" && (!$0.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -275,33 +303,19 @@ final class LlamaRuntime: @unchecked Sendable {
 
         guard let batch = llama_batch_ext_init(context) else { throw LlamaError.contextCreation }
         defer { llama_batch_ext_free(batch) }
-        guard let sampler = llama_sampler_chain_init(llama_sampler_chain_default_params()) else {
-            throw LlamaError.contextCreation
-        }
-        defer { llama_sampler_free(sampler) }
-        if let grammar {
-            guard let grammarSampler = llama_sampler_init_grammar(vocabulary, grammar, "root") else {
-                throw LlamaError.generationFailed
-            }
-            llama_sampler_chain_add(sampler, grammarSampler)
-        }
-        llama_sampler_chain_add(sampler, llama_sampler_init_top_k(40))
-        llama_sampler_chain_add(sampler, llama_sampler_init_top_p(0.9, 1))
-        llama_sampler_chain_add(sampler, llama_sampler_init_temp(grammar == nil ? 0.7 : 0.15))
-        llama_sampler_chain_add(sampler, llama_sampler_init_dist(LLAMA_DEFAULT_SEED))
-
-        var utf8 = TokenText()
         let outputLimit: Int
         let promptPosition: Int
         let format: LlamaOutputFormat
         var output: LlamaOutput
+        let session: LlamaChatSession?
         // Release the projector and the image buffers as soon as the prompt is in the KV cache.
         do {
             let prompt = try promptTokens(
                 messages, model: loadedModel, vocabulary: vocabulary, threads: threads,
                 limit: promptLimit, lastTurnLimit: maxTokens == nil ? contextSize - 1 : promptLimit,
-                enableReasoning: enableReasoning, cancellation: cancellation
+                enableReasoning: enableReasoning, chat: chat, cancellation: cancellation
             )
+            session = prompt.session
             outputLimit = maxTokens == nil ? contextSize - prompt.tokens.count : outputReserve
             format = grammar == nil ? prompt.format : .plain
             output = LlamaOutput(format: format, startsInReasoning: grammar == nil && prompt.startsInReasoning)
@@ -319,6 +333,44 @@ final class LlamaRuntime: @unchecked Sendable {
                 promptPosition = try images.evaluate(in: context, batchSize: batchSize, cancellation: cancellation)
             }
         }
+        if let session {
+            for index in 0..<outputLimit {
+                try cancellation.check()
+                let token = astrolabe_chat_sample(session.pointer, context)
+                guard token >= 0 else { throw LlamaError.generationFailed }
+                if llama_vocab_is_eog(vocabulary, token) { break }
+                let bytes = try tokenBytes(token, vocabulary: vocabulary, includeSpecial: true)
+                try session.feed(bytes, token: token, emit: emit)
+                if astrolabe_chat_stopped(session.pointer) { break }
+                if index + 1 == outputLimit {
+                    emit(.delta(.contextLimit))
+                    return
+                }
+                try decode([token][...], batch: batch, context: context, position: promptPosition + index,
+                           lastLogit: true, cancellation: cancellation)
+            }
+            try cancellation.check()
+            emit(.message(try session.finish(emit: emit)))
+            return
+        }
+
+        guard let sampler = llama_sampler_chain_init(llama_sampler_chain_default_params()) else {
+            throw LlamaError.contextCreation
+        }
+        defer { llama_sampler_free(sampler) }
+        if let grammar {
+            guard let grammarSampler = llama_sampler_init_grammar(vocabulary, grammar, "root") else {
+                throw LlamaError.generationFailed
+            }
+            llama_sampler_chain_add(sampler, grammarSampler)
+        }
+        llama_sampler_chain_add(sampler, llama_sampler_init_top_k(40))
+        llama_sampler_chain_add(sampler, llama_sampler_init_top_p(0.9, 1))
+        llama_sampler_chain_add(sampler, llama_sampler_init_temp(grammar == nil ? 0.7 : 0.15))
+        llama_sampler_chain_add(sampler, llama_sampler_init_dist(LLAMA_DEFAULT_SEED))
+
+        var utf8 = TokenText()
+        func publish(_ delta: LlamaDelta) { emit(.delta(delta)) }
         let reasoningBudget = max(1, min(outputReserve, outputLimit) / (enableReasoning ? 2 : 4))
         var reasoningTokens = 0
         var generatedTokens = 0
@@ -327,7 +379,7 @@ final class LlamaRuntime: @unchecked Sendable {
             let token = llama_sampler_sample(sampler, context, -1)
             if llama_vocab_is_eog(vocabulary, token) { break }
             let piece = try outputBytes(token, vocabulary: vocabulary, format: format)
-            output.append(utf8.append(piece)).forEach(emit)
+            output.append(utf8.append(piece)).forEach(publish)
             let position = promptPosition + generatedTokens
             generatedTokens += 1
             if generatedTokens == outputLimit { break }
@@ -343,9 +395,9 @@ final class LlamaRuntime: @unchecked Sendable {
                         inputs.append(contentsOf: closing)
                         generatedTokens += closing.count
                         closing.forEach { llama_sampler_accept(sampler, $0) }
-                        output.append(utf8.finish()).forEach(emit)
-                        output.finish().forEach(emit)
-                        output.append(end).forEach(emit)
+                        output.append(utf8.finish()).forEach(publish)
+                        output.finish().forEach(publish)
+                        output.append(end).forEach(publish)
                     }
                 }
             }
@@ -355,10 +407,10 @@ final class LlamaRuntime: @unchecked Sendable {
             )
         }
         try cancellation.check()
-        output.append(utf8.finish()).forEach(emit)
-        output.finish().forEach(emit)
+        output.append(utf8.finish()).forEach(publish)
+        output.finish().forEach(publish)
         if maxTokens == nil, generatedTokens == outputLimit {
-            emit(.contextLimit)
+            emit(.delta(.contextLimit))
         }
     }
 
@@ -449,7 +501,8 @@ final class LlamaRuntime: @unchecked Sendable {
         }
     }
 
-    private typealias Prompt = (tokens: PromptTokens, format: LlamaOutputFormat, startsInReasoning: Bool)
+    private typealias Prompt = (tokens: PromptTokens, format: LlamaOutputFormat, startsInReasoning: Bool,
+                                session: LlamaChatSession?)
 
     private func promptTokens(
         _ inputMessages: [LlamaMessage],
@@ -459,6 +512,7 @@ final class LlamaRuntime: @unchecked Sendable {
         limit: Int,
         lastTurnLimit: Int,
         enableReasoning: Bool,
+        chat: LlamaChatRequest?,
         cancellation: GenerationCancellation
     ) throws -> Prompt {
         // Keep invoked skills with their user turn. They are required instructions,
@@ -478,6 +532,9 @@ final class LlamaRuntime: @unchecked Sendable {
             throw LlamaError.invalidPrompt
         }
         let template = llama_model_chat_template(model.pointer, nil)
+        if chat != nil, template == nil, llama_model_chat_template(model.pointer, "tool_use") == nil {
+            throw UnsupportedChatTemplate()
+        }
         let source = template.map { String(cString: $0) } ?? ""
         let outputFormat = outputFormat(for: source, vocabulary: vocabulary)
         let system = messages.prefix(while: { $0.role == "system" })
@@ -489,6 +546,21 @@ final class LlamaRuntime: @unchecked Sendable {
         )
         func encode(_ history: [LlamaMessage]) throws -> Prompt {
             try cancellation.check()
+            if let chat {
+                var turns = [LlamaChatMessage(role: "system", content: chat.instructions)]
+                turns += history.map { LlamaChatMessage(role: $0.role, content: $0.content) }
+                turns += chat.history.map { turn in
+                    guard turn.role == "tool" else { return turn }
+                    return LlamaChatMessage(role: "tool", content: attachmentLiteral(turn.content, vocabulary: vocabulary),
+                                            name: turn.name, callID: turn.callID)
+                }
+                let session = try LlamaChatSession(model: model.pointer, messages: turns, tools: chat.toolsJSON,
+                                                   enableReasoning: chat.enableReasoning)
+                if let vision {
+                    return (.images(try session.imagePrompt(vision)), .plain, false, session)
+                }
+                return (.text(try session.tokens()), .plain, false, session)
+            }
             let formatted = try format(
                 history, template: template, source: source,
                 outputFormat: outputFormat, enableReasoning: enableReasoning
@@ -502,7 +574,7 @@ final class LlamaRuntime: @unchecked Sendable {
             let tail = formatted.text.trimmingCharacters(in: .whitespacesAndNewlines)
             let startsInReasoning = outputFormat == .think && tail.hasSuffix("<think>")
                 || outputFormat == .gemma4 && tail.hasSuffix("<|channel>thought")
-            return (tokens, outputFormat, startsInReasoning)
+            return (tokens, outputFormat, startsInReasoning, nil)
         }
 
         func fitFullContext(
@@ -565,10 +637,16 @@ final class LlamaRuntime: @unchecked Sendable {
                 )
             }
             let isLastTurn = firstTurn == lastUser
+            let completeHistory = chat?.hasTelegramHistory == true
             let hasAttachments = history.contains { $0.role == "user" && !$0.attachments.isEmpty }
             let fullByteCount = history.filter { $0.role == "user" }.flatMap(\.attachments)
                 .filter(\.usesFullContext).reduce(0) { $0 + ($1.text?.utf8.count ?? 0) }
-            if fullByteCount > 0,
+            if completeHistory || history.last?.attachments.contains(where: \.requiresCompleteText) == true {
+                let prompt = try encode(attachmentPrompt(in: history, excerptByteBudget: attachmentByteBudget,
+                                                         fullContextByteBudget: fullByteCount, vocabulary: vocabulary))
+                if prompt.tokens.count <= limit { return prompt }
+                if isLastTurn { throw LlamaError.telegramHistoryTooLong }
+            } else if fullByteCount > 0,
                let prompt = try fitFullContext(in: history, fullByteCount: fullByteCount, canShrink: isLastTurn) {
                 return prompt
             }

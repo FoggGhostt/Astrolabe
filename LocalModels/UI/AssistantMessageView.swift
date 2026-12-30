@@ -40,7 +40,12 @@ struct AssistantMessageView: View, Equatable {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            if let activity = message.toolActivity {
+            let activities = message.toolActivities
+            ForEach(activities.indices, id: \.self) { index in
+                let activity = activities[index]
+                if let thought = activity.precedingReasoning, thought.contains(where: { !$0.isWhitespace }) {
+                    ReasoningPanel(text: thought, isGenerating: false)
+                }
                 if let artifact = activity.artifact {
                     pdfCard(artifact)
                 }
@@ -53,6 +58,8 @@ struct AssistantMessageView: View, Equatable {
                     googleSearchLink(url)
                 } else if activity.tool == .latexPDF {
                     latexDetails(activity)
+                } else if activity.tool == .telegram {
+                    toolStatus(activity)
                 } else if let output = activity.output {
                     DisclosureGroup {
                         if let sources = activity.sources, !sources.isEmpty {
@@ -104,6 +111,7 @@ struct AssistantMessageView: View, Equatable {
                         message.toolActivity?.searchURL == nil &&
                         message.toolActivity?.artifact == nil &&
                         message.toolActivity?.createdSkill == nil &&
+                        !(message.toolActivity?.tool == .telegram && message.toolActivity?.progress != nil) &&
                         message.toolActivity?.status != .failed && message.toolActivity?.status != .cancelled {
                 Text("Финальный ответ не был сгенерирован.")
                     .font(.subheadline)
@@ -303,6 +311,7 @@ struct AssistantMessageView: View, Equatable {
         case .running where activity.tool == .latexPDF: activity.progress ?? "Собираю PDF…"
         case .running where activity.tool == .writeSkill: activity.progress ?? "Выполняется…"
         case .running: activity.sources?.isEmpty == false ? "Читаю ссылки…" : "Выполняется…"
+        case .completed where activity.tool == .telegram: activity.progress ?? "Готово"
         case .completed: "Готово"
         case .failed: "Ошибка"
         case .cancelled: "Отменено"
