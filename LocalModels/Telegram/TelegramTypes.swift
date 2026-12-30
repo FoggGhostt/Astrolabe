@@ -16,6 +16,18 @@ struct TelegramHistory {
     let coverage: String
 }
 
+enum TelegramReplyRequest: Equatable {
+    case latest
+    case id(Int64)
+}
+
+extension TelegramMessagePreview {
+    var replyLabel: String {
+        let timestamp = date.formatted(date: .numeric, time: .shortened)
+        return "Ответ на сообщение \(id) · \(timestamp)\n\(text)"
+    }
+}
+
 enum TelegramMessageParts {
     static func split(_ text: String, limit: Int = 4096) throws -> [String] {
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
@@ -99,6 +111,9 @@ extension TelegramChat {
         let text = normalized(request)
         guard !text.isEmpty else { return [] }
         let matches = allowed.filter { chat in
+            if chat.isSavedMessages, text.range(of: #"\bизбранн(?:ом|ого|ое)\b"#, options: .regularExpression) != nil {
+                return true
+            }
             let title = normalized(chat.displayName)
             guard !title.isEmpty else { return false }
             let escaped = NSRegularExpression.escapedPattern(for: title)
@@ -158,22 +173,52 @@ extension TelegramChat {
 }
 
 struct TelegramMessagePreview: Hashable {
+    struct Topic: Hashable {
+        private let type: String
+        private let key: String
+        private let id: Int64
+
+        init?(_ data: TelegramJSON) {
+            type = data.type
+            switch type {
+            case "messageTopicForum": key = "forum_topic_id"
+            case "messageTopicThread": key = "message_thread_id"
+            case "messageTopicDirectMessages": key = "direct_messages_chat_topic_id"
+            case "messageTopicSavedMessages": key = "saved_messages_topic_id"
+            default: return nil
+            }
+            id = data.id(key)
+            guard id != 0 else { return nil }
+        }
+
+        var json: TelegramJSON { ["@type": type, key: id] }
+    }
+
     let id: Int64
+    let chatID: Int64
+    let topic: Topic?
     let date: Date
+    private let editDate: Int
     let outgoing: Bool
     let text: String
 
     init?(message: TelegramJSON) {
         guard !message.isEmpty else { return nil }
         id = message.id()
+        chatID = message.id("chat_id")
+        topic = Topic(message.object("topic_id"))
         date = Date(timeIntervalSince1970: TimeInterval(message.integer("date")))
+        editDate = message.integer("edit_date")
         outgoing = message["is_outgoing"] as? Bool == true
         text = Self.preview(message.object("content"))
     }
 
     private init(original: Self, content: TelegramJSON) {
         id = original.id
+        chatID = original.chatID
+        topic = original.topic
         date = original.date
+        editDate = original.editDate
         outgoing = original.outgoing
         text = Self.preview(content)
     }

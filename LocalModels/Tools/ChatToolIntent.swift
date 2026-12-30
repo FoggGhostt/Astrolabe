@@ -17,7 +17,7 @@ struct TelegramToolRequest: Decodable {
         text = try fields.decodeIfPresent(String.self, forKey: .text)
         limit = try fields.decodeIfPresent(Int.self, forKey: .limit)
         let valid = switch action {
-        case "list":
+        case "list", "search":
             chat == nil && text == nil && limit == nil
         case "read":
             chat?.isEmpty == false && text == nil && (limit.map { $0 > 0 } ?? true)
@@ -51,8 +51,42 @@ enum ChatToolIntent {
         return current.requestsTelegramSend
     }
 
+    static func telegramReplyTarget(in request: String) throws -> TelegramReplyRequest? {
+        guard requestsTelegramSend(request) else { return nil }
+        let body = request.range(of: #"\b(?:текст(?:ом)?|text)\b|[«„“"\n]"#, options: [.regularExpression, .caseInsensitive])
+        let address = request[..<(body?.lowerBound ?? request.endIndex)]
+        let command = #"\b(?:ответь(?:те)?|ответить|reply|отправь(?:те)?\s+ответ\s+на|в\s+ответ\s+на)\b"#
+        guard address.range(of: command, options: [.regularExpression, .caseInsensitive]) != nil else { return nil }
+        let latest = #"\b(?:последн(?:ее|ему)\s+сообщени[ею]|(?:last|latest)\s+message)\b"#
+        let idPattern = #"\b(?:(?:сообщени[ею]|message)\s+(?:id\s*[:=]?\s*|#)|id\s+сообщения\s*[:=]?\s*)(\d+)\b"#
+        let regex = try NSRegularExpression(pattern: idPattern, options: [.caseInsensitive])
+        let matches = regex.matches(in: String(address), range: NSRange(location: 0, length: address.utf16.count))
+        let isLatest = address.range(of: latest, options: [.regularExpression, .caseInsensitive]) != nil
+        if isLatest && matches.isEmpty { return .latest }
+        if !isLatest, matches.count == 1, let range = Range(matches[0].range(at: 1), in: address),
+           let id = Int64(address[range]), id > 0, id <= 9_007_199_254_740_991 {
+            return .id(id)
+        }
+        throw TelegramError("Укажите, на какое сообщение ответить. Например, «Ответь на последнее сообщение в Telegram в Избранном» или укажите ID сообщения.")
+    }
+
+    static func telegramSearchQuery(_ request: String) -> String? {
+        UserRequest(request).telegramSearchQuery
+    }
+
+    static func telegramLiteral(in request: String) -> String? {
+        guard requestsTelegramSend(request),
+              let marker = request.range(of: #"\b(?:текст(?:ом)?|text)\s*[:=]?\s*"#, options: [.regularExpression, .caseInsensitive]) else {
+            return nil
+        }
+        let body = request[marker.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let first = body.first, let last = body.last,
+              ["«»", "„“", "“”", "\"\""].contains(String([first, last])), body.count > 2 else { return nil }
+        return String(body.dropFirst().dropLast())
+    }
+
     static func telegramMessageCount(in request: String) -> Int? {
-        let pattern = #"(?<!\d)\d+(?=\s+(?:последн\w*\s+|нов\w*\s+)?(?:сообщени\w*|messages?\b))"#
+        let pattern = #"(?<![\d:./-])\d+(?=\s+(?:последн\w*\s+|нов\w*\s+)?(?:сообщени\w*|messages?\b))"#
         guard let range = request.range(of: pattern, options: [.regularExpression, .caseInsensitive]),
               let value = Int(request[range]), value > 0 else { return nil }
         return value
@@ -60,10 +94,7 @@ enum ChatToolIntent {
 
     static func requestsTelegramHistory(_ request: String) -> Bool {
         let current = UserRequest(request)
-        return current.prose.range(
-            of: #"\b(?:прочита\w*|прочти\w*|почитай\w*|читай\w*|перескажи\w*|суммаризируй\w*|read|summari[sz]e)\b"#,
-            options: [.regularExpression, .caseInsensitive]
-        ) != nil
+        return current.requestsTelegramHistory
     }
 
     enum Route {
@@ -534,11 +565,23 @@ enum ChatToolIntent {
             blocksAllTools || blocksNetwork || matches(#"\b(?:без|without|no|не\s+(?:используй\w*|использовать|вызови\w*|открывай\w*|запускай\w*)|(?:do\s+not|don['’]t)\s+(?:use|call|open))\s+(?:(?:инструмент|the)\s+)?(?:telegram|телеграм\w*|тг)\b"#)
         }
 
+        var requestsTelegramHistory: Bool {
+            matches(#"\b(?:прочита\w*|прочти\w*|почитай\w*|читай\w*|перескажи\w*|суммаризируй\w*|read|summari[sz]e)\b"#)
+                || matches(#"\b(?:что\s+(?:обсуждали|обсуждалось|писали|произошло)|(?:сделай|составь|дай|подготовь)\s+(?:сводку|выжимку|резюме|саммари)|(?:покажи|найди|проверь|посмотри|получи|show|find)\w*\s+[^.!?\n]{0,40}\b(?:сообщени\w*|переписк\w*|истори\w*|messages?|history))\b"#)
+        }
+
+        var telegramSearchQuery: String? {
+            guard !blocksTelegram, !requestsTelegramSend, !isAboutCode, !describesToolRatherThanUsingIt else { return nil }
+            return TelegramSearch.query(in: prose)
+        }
+
         var requestsTelegramSend: Bool {
-            guard !blocksTelegram, !matches(#"\b(?:не\s+(?:отправ\w*|пиши\w*|отвечай\w*|посылай\w*)|без\s+отправк\w*|(?:do\s+not|don['’]t)\s+(?:send|write|reply)|without\s+sending)\b"#) else {
+            guard !blocksTelegram, !matches(#"\b(?:не\s+(?:отправ\w*|пиши\w*|отвечай\w*|ответь\w*|посылай\w*)|без\s+отправк\w*|(?:do\s+not|don['’]t)\s+(?:send|write|reply)|without\s+sending)\b"#) else {
                 return false
             }
-            if matches(#"\b(?:отправь(?:те)?|отправить|отправляй(?:те)?|ответь(?:те)?|перешли(?:те)?|пошли(?:те)?|опубликуй(?:те)?|send|reply|post|publish)\b"#) {
+            let command = prose.replacingOccurrences(of: #"«[^»\n]*»|„[^“\n]*“|“[^”\n]*”|"[^"\n]*""#, with: " ", options: .regularExpression)
+            if command.range(of: #"\b(?:отправь(?:те)?|отправить|отправляй(?:те)?|ответь(?:те)?|ответить|перешли(?:те)?|пошли(?:те)?|опубликуй(?:те)?|send|reply|post|publish)\b"#,
+                             options: [.regularExpression, .caseInsensitive]) != nil {
                 return true
             }
             // A request to write a summary of a chat does not authorize sending it.
@@ -690,9 +733,9 @@ enum ChatToolIntent {
                       !matches(#"^\s*(?:как|почему|how|why)\b|\b(?:telegram\s+(?:api|bot)|бот\w*\s+(?:в\s+)?телеграм\w*)\b"#) else {
                     return false
                 }
-                if matches(command) { return true }
+                if matches(command) || telegramSearchQuery != nil { return true }
                 guard matches(#"\b(?:telegram|телеграм\w*|тг)\b"#) else { return false }
-                return requestsTelegramSend || matches(#"\b(?:прочита\w*|прочти\w*|читай\w*|почитай\w*|покажи\w*|открой\w*|проверь\w*|посмотри\w*|найди\w*|перескажи\w*|суммаризируй\w*|пришли\w*|получи\w*|прочесть|read|list|show|check|fetch|summari[sz]e)\b|\b(?:что|кто)\s+(?:нового|написал\w*|в\s+(?:тг|телеграм\w*|telegram))\b"#)
+                return requestsTelegramSend || requestsTelegramHistory || matches(#"\b(?:покажи\w*|открой\w*|проверь\w*|посмотри\w*|найди\w*|пришли\w*|получи\w*|прочесть|list|show|check|fetch)\b|\b(?:что|кто)\s+(?:нового|написал\w*|в\s+(?:тг|телеграм\w*|telegram))\b"#)
             case .webSearch:
                 return !blocksSearch && (matches(command) || matches(
                     #"\b(?:найди\w*|поищи\w*|посмотри\w*|открой\w*|search|find|look\s+up)\s+[^.!?\n]*?\b(?:в|через|on|with|using|via)\s+(?:google|гугл\w*)\b|^\s*(?:погугли\b|google\s+)"#

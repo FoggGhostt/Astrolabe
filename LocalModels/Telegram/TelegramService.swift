@@ -352,10 +352,22 @@ final class TelegramService: ObservableObject {
     }
 }
 
+@MainActor
 struct TelegramDraft: Identifiable {
     let id = UUID()
     let chat: TelegramChat
-    let parts: [String]
+    let parts: [TelegramFormattedText]
+    let replyTo: TelegramMessagePreview?
+}
+
+extension TelegramFormattedText {
+    var links: [String] {
+        entities.map { $0.object("type").string("url") }.filter { !$0.isEmpty }
+    }
+
+    var confirmationText: String {
+        ([text] + links).joined(separator: "\n")
+    }
 }
 
 extension TelegramService {
@@ -372,6 +384,40 @@ extension TelegramService {
         return chats.filter { grant.contains($0.id) }
     }
 
+    func searchHistory(query: String, request: String, limit: Int?) async throws -> TelegramHistory {
+        var scope = request
+        if let match = scope.range(of: query, options: [.caseInsensitive, .backwards]) {
+            scope.replaceSubrange(match, with: " ")
+        }
+        let period = try TelegramDateRange.parse(scope)
+        let allowed = try await allowedChats()
+        guard let client, let grant = access else { throw TelegramError("Сеанс Telegram завершён.") }
+        let targets: [TelegramChat]
+        if scope.range(of: #"\bво\s+всех\s+(?:доступных\s+)?чатах\b"#, options: [.regularExpression, .caseInsensitive]) != nil {
+            targets = allowed
+        } else if let chat = try TelegramChat.recipient(in: scope, among: allowed) {
+            targets = [chat]
+        } else if scope.range(of: #"\b(?:в|из|по)\s+(?:чат[аеу]|групп[еы]|канал[ае])\s+\S"#,
+                              options: [.regularExpression, .caseInsensitive]) != nil {
+            throw TelegramError("Уточните название разрешённого чата для поиска.")
+        } else {
+            targets = allowed
+        }
+        guard !targets.isEmpty else { throw TelegramError("Нет доступных чатов Telegram.") }
+        let result = try await TelegramSearch.search(query: query, chats: targets, period: period, limit: limit) { method, arguments in
+            try Task.checkCancellation()
+            guard self.client === client, self.state == .ready, self.access == grant,
+                  ChatToolPreferences.shared.isEnabled(.telegram) else {
+                throw TelegramError("Доступ к Telegram изменился.")
+            }
+            return try await client.request(method, arguments)
+        }
+        guard self.client === client, state == .ready, access == grant, ChatToolPreferences.shared.isEnabled(.telegram) else {
+            throw TelegramError("Доступ к Telegram изменился.")
+        }
+        return result
+    }
+
     func chatHints(for request: String) async throws -> String {
         let allowed = try await allowedChats()
         let mentioned = TelegramChat.mentioned(in: request, among: allowed)
@@ -383,8 +429,56 @@ extension TelegramService {
         try TelegramChat.recipient(in: request, among: await allowedChats())
     }
 
+    func replyTarget(for request: String, selection: TelegramReplyRequest) async throws -> TelegramMessagePreview {
+        guard let chat = try await recipient(for: request) else {
+            throw TelegramError("Укажите название или ID чата, в котором нужно ответить.")
+        }
+        guard let client, let grant = access else { throw TelegramError("Сеанс Telegram завершён.") }
+        let preview = try await replyMessage(in: chat, selection: selection, client: client)
+        try checkAccess(to: chat, client: client, grant: grant)
+        return preview
+    }
+
+    private func replyMessage(in chat: TelegramChat, selection: TelegramReplyRequest,
+                              client: TelegramClient) async throws -> TelegramMessagePreview {
+        let message: TelegramJSON
+        switch selection {
+        case .latest:
+            let history = try await client.request("getChatHistory", [
+                "chat_id": chat.id, "from_message_id": 0, "offset": 0, "limit": 1, "only_local": false
+            ])
+            guard let last = history.objects("messages").first else {
+                throw TelegramError("В чате нет сообщений для ответа.")
+            }
+            message = last
+        case .id(let id):
+            guard id > 0 else { throw TelegramError("Укажите корректный ID сообщения.") }
+            do {
+                message = try await client.request("getMessage", ["chat_id": chat.id, "message_id": id])
+            } catch let error as TelegramError where error.code == 404 {
+                throw TelegramError("Сообщение для ответа не найдено в этом чате.")
+            }
+            guard message.id() == id else { throw TelegramError("Telegram вернул другое сообщение.") }
+        }
+        guard let preview = TelegramMessagePreview(message: message), preview.id > 0,
+              preview.chatID == chat.id, message.object("sending_state").isEmpty,
+              message.object("topic_id").isEmpty || preview.topic != nil else {
+            throw TelegramError("Невозможно определить сообщение или тему для ответа в этом чате.")
+        }
+        return preview
+    }
+
+    private func checkAccess(to chat: TelegramChat, client: TelegramClient, grant: TelegramAccess) throws {
+        try Task.checkCancellation()
+        guard self.client === client, state == .ready, access == grant, grant.contains(chat.id),
+              directory[chat.id]?.title == chat.title, ChatToolPreferences.shared.isEnabled(.telegram) else {
+            throw TelegramError("Доступ к Telegram изменился.")
+        }
+    }
+
     func execute(
         action: String, chat: String?, text: String?, limit: Int?, request: String = "",
+        replyTo: TelegramMessagePreview? = nil,
         confirm: (@MainActor (TelegramDraft) async throws -> Bool)? = nil
     ) async throws -> String {
         if action == "read" {
@@ -401,21 +495,37 @@ extension TelegramService {
         let target = try TelegramChat.resolve(query, among: allowed, request: request)
         switch action {
         case "send":
-            let parts = try TelegramMessageParts.split(text ?? "")
+            if let replyTo {
+                guard replyTo.chatID == target.id,
+                      try TelegramChat.recipient(in: request, among: allowed)?.id == target.id else {
+                    throw TelegramError("Укажите чат, которому принадлежит сообщение для ответа.")
+                }
+            }
+            let parts = try TelegramFormattedText.split(text ?? "")
             if ChatToolPreferences.shared.confirmTelegramSend {
-                let draft = TelegramDraft(chat: target, parts: parts)
+                let draft = TelegramDraft(chat: target, parts: parts, replyTo: replyTo)
                 let approved = try await (confirm ?? self.confirm)(draft)
                 guard approved else { return "Отправка отменена." }
             }
+            if let replyTo {
+                try checkAccess(to: target, client: client, grant: grant)
+                let current = try await replyMessage(in: target, selection: .id(replyTo.id), client: client)
+                guard current == replyTo else {
+                    throw TelegramError("Сообщение изменилось. Повторите запрос для ответа.")
+                }
+                try checkAccess(to: target, client: client, grant: grant)
+                let properties = try await client.request("getMessageProperties", [
+                    "chat_id": target.id, "message_id": replyTo.id
+                ])
+                guard properties["can_be_replied"] as? Bool == true else {
+                    throw TelegramError("Telegram не разрешает ответить на это сообщение.")
+                }
+            }
             for (index, part) in parts.enumerated() {
                 do {
-                    try Task.checkCancellation()
-                    guard self.client === client, state == .ready, access == grant,
-                          directory[target.id]?.title == target.title,
-                          ChatToolPreferences.shared.isEnabled(.telegram) else {
-                        throw TelegramError("Доступ к Telegram изменился.")
-                    }
-                    try await client.sendText(chatID: target.id, text: part)
+                    try checkAccess(to: target, client: client, grant: grant)
+                    try await client.sendText(chatID: target.id, text: part,
+                                              replyTo: index == 0 ? replyTo : nil, topic: replyTo?.topic)
                 } catch {
                     if index == 0 { throw error }
                     throw TelegramError("Отправлено \(index) из \(parts.count). \(error.localizedDescription)")
@@ -428,13 +538,18 @@ extension TelegramService {
     }
 
     func readHistory(chat: String?, limit: Int?, request: String) async throws -> TelegramHistory {
+        let period = try TelegramDateRange.parse(request)
         let allowed = try await allowedChats()
         guard let client, let grant = access else { throw TelegramError("Сеанс Telegram завершён.") }
-        let target = try TelegramChat.resolve(chat ?? "", among: allowed, request: request)
-        let period = TelegramDateRange.resolve(request)
+        let target: TelegramChat
+        if let addressed = try TelegramChat.recipient(in: request, among: allowed) {
+            target = addressed
+        } else {
+            target = try TelegramChat.resolve(chat ?? "", among: allowed, request: request)
+        }
         let allMessages = request.range(of: #"\b(?:все\s+сообщения|всю\s+(?:историю|переписку)|all\s+messages)\b"#,
                                         options: [.regularExpression, .caseInsensitive]) != nil
-        let count = period != nil || allMessages ? nil : limit
+        let count = allMessages ? nil : limit
         let result = try await history(client: client, chat: target, count: count, period: period)
         guard access == grant, ChatToolPreferences.shared.isEnabled(.telegram), self.client === client else {
             throw TelegramError("Доступ к Telegram изменился.")
@@ -451,10 +566,14 @@ extension TelegramService {
         var authors: [Int64: String] = [:]
         if let period {
             // TDLib returns the last message at or before this second, including the anchor itself.
-            let end = Int(period.end.timeIntervalSince1970) - 1
+            let end = min(Int(period.end.timeIntervalSince1970.rounded(.up)) - 1, Int(Int32.max))
+            guard end >= 0 else {
+                return TelegramHistory(text: "За указанный период сообщений нет.", coverage: "Нет сообщений")
+            }
             do {
                 let anchor = try await client.request("getChatMessageByDate", ["chat_id": chat.id, "date": end])
                 cursor = anchor.id()
+                guard cursor != 0 else { throw TelegramError("Telegram не вернул начало истории за указанный период.") }
             } catch let error as TelegramError where error.code == 404 {
                 return TelegramHistory(text: "За указанный период сообщений нет.", coverage: "Нет сообщений")
             }
@@ -500,7 +619,7 @@ extension TelegramService {
                 }
                 if newest == nil { newest = date }
                 oldest = date
-                lines.append("\(date.formatted(date: .numeric, time: .shortened)) · \(author): \(body.isEmpty ? "[Без текста]" : body)")
+                lines.append("\(date.formatted(date: .numeric, time: .shortened)) · ID сообщения \(message.id()) · \(author): \(body.isEmpty ? "[Без текста]" : body)")
                 if lines.count == count { finished = true; break }
             }
         }

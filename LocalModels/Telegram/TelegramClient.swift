@@ -6,8 +6,8 @@ final class TelegramClient {
     private static let receiver = DispatchQueue(label: "dev.kontur.telegram.receive", qos: .utility)
     private let id: Int32
     private var requests: [String: CheckedContinuation<Data, Error>] = [:]
-    private var sendResults: [Int64: Result<Void, Error>] = [:]
-    private var pendingSends: [Int64: CheckedContinuation<Void, Error>] = [:]
+    private var sendResults: [Int64: Result<Int64, Error>] = [:]
+    private var pendingSends: [Int64: CheckedContinuation<Int64, Error>] = [:]
     private var closed = false
     var onUpdate: ((TelegramJSON) -> Void)?
 
@@ -61,22 +61,42 @@ final class TelegramClient {
         return object
     }
 
-    func sendText(chatID: Int64, text: String) async throws {
-        let response = try await request("sendMessage", [
+    func sendText(chatID: Int64, text: TelegramFormattedText, replyTo: TelegramMessagePreview? = nil,
+                  topic: TelegramMessagePreview.Topic? = nil) async throws {
+        var arguments: TelegramJSON = [
             "chat_id": chatID,
             "input_message_content": [
                 "@type": "inputMessageText",
-                "text": ["@type": "formattedText", "text": text, "entities": []],
+                "text": text.json,
                 "clear_draft": false
             ] as TelegramJSON
-        ])
+        ]
+        if let topic { arguments["topic_id"] = topic.json }
+        if let replyTo {
+            guard replyTo.chatID == chatID else { throw TelegramError("Сообщение из другого чата.") }
+            arguments["reply_to"] = [
+                "@type": "inputMessageReplyToMessage", "message_id": replyTo.id,
+                "checklist_task_id": 0, "poll_option_id": ""
+            ] as TelegramJSON
+        }
+        let response = try await request("sendMessage", arguments)
         let state = response.object("sending_state")
         if state.type == "messageSendingStateFailed" {
             let error = state.object("error")
             throw TelegramError(code: error.integer("code"), message: error.string("message"))
         }
-        guard state.type == "messageSendingStatePending" else { return }
-        let messageID = response.id()
+        let repliedID: Int64
+        if state.type == "messageSendingStatePending" {
+            repliedID = try await sendConfirmation(for: response.id())
+        } else {
+            repliedID = response.object("reply_to").id("message_id")
+        }
+        if let replyTo, repliedID != replyTo.id {
+            throw TelegramError("Сообщение отправлено, но Telegram не подтвердил привязку ответа. Проверьте чат.")
+        }
+    }
+
+    private func sendConfirmation(for messageID: Int64) async throws -> Int64 {
         if let result = sendResults.removeValue(forKey: messageID) {
             return try result.get()
         }
@@ -87,7 +107,7 @@ final class TelegramClient {
             )
         }
         defer { timeout.cancel() }
-        try await withCheckedThrowingContinuation { continuation in
+        return try await withCheckedThrowingContinuation { continuation in
             pendingSends[messageID] = continuation
         }
     }
@@ -104,8 +124,9 @@ final class TelegramClient {
         } else if json.type == "updateMessageSendSucceeded" || json.type == "updateMessageSendFailed" {
             let messageID = json.id("old_message_id")
             let error = json.object("error")
-            let result: Result<Void, Error> = json.type == "updateMessageSendSucceeded"
-                ? .success(()) : .failure(TelegramError(code: error.integer("code"), message: error.string("message")))
+            let replyID = json.object("message").object("reply_to").id("message_id")
+            let result: Result<Int64, Error> = json.type == "updateMessageSendSucceeded"
+                ? .success(replyID) : .failure(TelegramError(code: error.integer("code"), message: error.string("message")))
             if let send = pendingSends.removeValue(forKey: messageID) {
                 send.resume(with: result)
             } else {

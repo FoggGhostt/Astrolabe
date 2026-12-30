@@ -12,6 +12,8 @@ xcrun swiftc -o "$test_binary" \
   "$repo_root/LocalModels/Tools/ChatToolIntent.swift" \
   "$repo_root/LocalModels/Telegram/TelegramTypes.swift" \
   "$repo_root/LocalModels/Telegram/TelegramDateRange.swift" \
+  "$repo_root/LocalModels/Telegram/TelegramSearch.swift" \
+  "$repo_root/LocalModels/Telegram/TelegramFormattedText.swift" \
   "$repo_root/LocalModels/Tools/ChatToolPreferences.swift" \
   "$repo_root/LocalModels/Tools/SkillWriteRequest.swift" \
   "$repo_root/LocalModels/Tools/WebPage.swift" \

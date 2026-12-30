@@ -141,6 +141,16 @@ struct SkillToolIntentTests {
         let longWord = String(repeating: "а", count: 8193)
         let split = try TelegramMessageParts.split(longWord)
         try expect(split.count == 3 && split.joined() == longWord, "Text without spaces should split safely")
+        let marked = try TelegramFormattedText.split("😀 **важно**\n> Цитата\n[ссылка](https://example.com)")
+        try expect(marked.first?.text == "😀 важно\nЦитата\nссылка", "Markdown markers leaked into the message")
+        let entities = marked.first?.entities ?? []
+        try expect(entities.map { $0.object("type").type } == ["textEntityTypeBold", "textEntityTypeBlockQuote", "textEntityTypeTextUrl"],
+                   "Missing Telegram formatting")
+        try expect(entities.first?.integer("offset") == 3 && entities.first?.integer("length") == 5,
+                   "Entity offsets must use UTF-16")
+        let many = try TelegramFormattedText.split("**" + longWord + "**")
+        try expect(many.count == 3 && many.allSatisfy { $0.entities.first?.integer("length") == $0.text.utf16.count },
+                   "Formatting was lost across parts")
     }
 
     private static func checkFileRouting(enabled: [ChatTool]) throws {
@@ -211,6 +221,10 @@ struct SkillToolIntentTests {
                    "The requested count must be preserved")
         try expect(ChatToolIntent.telegramMessageCount(in: "Прочитай сообщения за 27 декабря") == nil,
                    "A date must not become a message count")
+        try expect(ChatToolIntent.telegramMessageCount(in: "Покажи до 11:30 сообщения в Telegram") == nil,
+                   "Minutes must not become a message count")
+        try expect(plan("Что обсуждали в Telegram в группе Проект с 12 по 15 декабря?")?.required == [.telegram],
+                   "A discussion for a period needs Telegram history")
     }
 
     private static func checkTelegramDates() throws {
@@ -236,6 +250,37 @@ struct SkillToolIntentTests {
         for request in ["Прочитай последние 27 сообщений", "за 31 февраля", "Покажи 20 сообщений в Telegram"] {
             try expect(TelegramDateRange.resolve(request, now: now, calendar: calendar) == nil, "Invalid date: \(request)")
         }
+
+        func date(_ day: Int, _ hour: Int = 0, _ minute: Int = 0) -> Date {
+            calendar.date(from: DateComponents(year: 2026, month: 12, day: day, hour: hour, minute: minute))!
+        }
+        let periods: [(String, Date, Date)] = [
+            ("с 12 по 15 декабря", date(12), date(16)),
+            ("с 27 декабря 2026 10:30 до 28 декабря 14:00", date(27, 10, 30), date(28, 14)),
+            ("вчера с 9:00 до 11:30", date(27, 9), date(27, 11, 30)),
+            ("с 09:00 по 11:30 27 декабря", date(27, 9), date(27, 11, 31)),
+            ("27.12.2026 20:00–02:00", date(27, 20), date(28, 2)),
+            ("с вчера 18:00 до сегодня 08:00", date(27, 18), date(28, 8)),
+            ("с 18:00 до 20:00", date(28, 18), date(28, 20)),
+            ("2026-12-27 21:00 — 2026-12-28 00:15", date(27, 21), date(28, 0, 15)),
+            ("чат ID -100123 за 27.12.2026 с 10:00 до 11:00", date(27, 10), date(27, 11))
+        ]
+        for (request, first, end) in periods {
+            let interval = try TelegramDateRange.parse(request, now: now, calendar: calendar)
+            try expect(interval?.start == first && interval?.end == end, "Wrong period: \(request)")
+        }
+        let crossYear = try TelegramDateRange.parse("с 30 декабря по 1 января", now: january, calendar: calendar)
+        try expect(crossYear?.start == date(30) && crossYear?.end == january, "Year boundary was lost")
+        for request in ["с 31 февраля по 1 марта", "вчера с 25:00 до 26:00", "с 28.12.2026 по 27.12.2026"] {
+            let rejected: Bool
+            do {
+                _ = try TelegramDateRange.parse(request, now: now, calendar: calendar)
+                rejected = false
+            } catch {
+                rejected = true
+            }
+            try expect(rejected, "Invalid period must not fall back to unrestricted history: \(request)")
+        }
     }
 
     private static func checkTelegramRecipients() throws {
@@ -248,6 +293,10 @@ struct SkillToolIntentTests {
         try expect(qualified.id == contact.id, "The chat type was treated as part of the name")
         let direct = try TelegramChat.recipient(in: prompt, among: [contact, group])
         try expect(direct?.id == contact.id, "The explicit recipient should be resolved before drafting")
+        let saved = TelegramChat(id: 99, title: "", kind: .privateChat, archived: false,
+                                 folderIDs: [], isSavedMessages: true, photoID: nil, lastMessage: nil)
+        let history = try TelegramChat.recipient(in: "Прочитай Telegram в Избранном за вчера", among: [saved, group])
+        try expect(history?.id == saved.id, "Saved Messages in a declined form should resolve")
         let byID = try TelegramChat.recipient(in: "Отправь в Telegram в чат ID -202 текст 101", among: [contact, group])
         try expect(byID?.id == group.id, "The explicit chat ID should disambiguate recipients")
         let number = try TelegramChat.recipient(in: "Отправь в Telegram число 101", among: [contact])
@@ -268,11 +317,31 @@ struct SkillToolIntentTests {
     }
 
     private static func checkTelegramRouting(enabled: [ChatTool]) throws {
+        let latest = try ChatToolIntent.telegramReplyTarget(in: "Ответь на последнее сообщение в Telegram в Избранном")
+        let specific = try ChatToolIntent.telegramReplyTarget(in: "Ответь в Telegram в чат ID 99 на сообщение ID 1048576 текстом «Принято»")
+        try expect(latest == .latest && specific == .id(1048576), "Telegram reply target lost")
+        let plain = try ChatToolIntent.telegramReplyTarget(in: "Отправь в Telegram в Избранное текст «Ответь на сообщение ID 123»")
+        try expect(plain == nil, "Quoted text cannot select a reply")
+        try expect(ChatToolIntent.telegramLiteral(in: "Ответь в Telegram в Избранном на последнее сообщение текстом «**Принято**»") == "**Принято**",
+                   "A literal response should retain its formatting before conversion")
+        do {
+            _ = try ChatToolIntent.telegramReplyTarget(in: "Ответь в Telegram в Избранном на сообщение ID 0")
+            throw TestFailure("Invalid reply could become a new message")
+        } catch is TelegramError {}
+        let search = "Найди в Telegram сообщения про релиз за вчера"
+        try expect(ChatToolIntent.telegramSearchQuery(search) == "релиз", "Search query included the date")
+        try expect(ChatToolIntent.telegramSearchQuery("Поищи во всех доступных чатах «проект»") == "проект",
+                   "Cross-chat search not recognized")
+        try expect(ChatToolIntent.telegramSearchQuery("Не используй Telegram, найди сообщения про релиз") == nil,
+                   "Search ignored an explicit prohibition")
+        try expect(!ChatToolIntent.requestsTelegramSend("Найди в Telegram сообщения «ответь»"),
+                   "A search phrase must not authorize sending")
         try expect(ChatToolIntent.requestsTelegramSend("Отправь Анне сообщение в Telegram"), "Explicit send was blocked")
         try expect(!ChatToolIntent.requestsTelegramSend("Прочитай Telegram, но не отправляй сообщения"), "Reading permitted a send")
         for request in [
             "Покажи чаты в Telegram", "Прочитай последние сообщения в телеграмме",
-            "Отправь в ТГ Анне «Привет»", "Read my Telegram messages", "Use telegram"
+            "Отправь в ТГ Анне «Привет»", "Read my Telegram messages", "Use telegram", search,
+            "Ответь на последнее сообщение в Telegram в Избранном"
         ] {
             guard case .require(.telegram) = route(request, enabled: enabled),
                   case .unavailable(.telegram) = route(request, enabled: [.webSearch]) else {
@@ -289,7 +358,7 @@ struct SkillToolIntentTests {
         }
         try expectFallback(route("@inbox Без Telegram", enabled: enabled, skills: [skill]), excluding: [.telegram])
         for payload in [
-            #"{"action":"list"}"#, #"{"action":"read","chat":"-100123","limit":10}"#,
+            #"{"action":"list"}"#, #"{"action":"search"}"#, #"{"action":"read","chat":"-100123","limit":10}"#,
             #"{"action":"read","chat":"Группа","limit":500}"#, #"{"action":"read","chat":"Группа","limit":null}"#,
             #"{"action":"send","chat":"Группа","text":"Привет"}"#
         ] {

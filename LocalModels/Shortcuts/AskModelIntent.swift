@@ -88,7 +88,8 @@ struct AskModelIntent: AppIntent, ProgressReportingIntent {
     private func response(for text: String, at url: URL, useGPU: Bool) async throws -> String {
         let reply = try await ChatToolRunner.telegramReply(modelURL: url, request: text, useGPU: useGPU) { draft in
             let recipient = "\(draft.chat.displayName) · ID \(draft.chat.id)"
-            let body = draft.parts.joined(separator: "\n\n")
+            let body = ([draft.replyTo?.replyLabel].compactMap { $0 } + draft.parts.map(\.confirmationText))
+                .joined(separator: "\n\n")
             try await requestConfirmation(actionName: .send, dialog: "Отправить в Telegram?\n\(recipient)\n\n\(body)")
             return true
         }

@@ -33,20 +33,35 @@ struct TelegramDetailsView: View {
             }
             Text("Чтение и отправка сообщений")
                 .foregroundStyle(KonturTheme.muted)
-            Text("Здесь появится описание возможностей инструмента Telegram.")
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    Text("Период").font(.headline)
+                    Text("«Прочитай Telegram в Избранном за вчера с 09:00 до 11:30»")
+                    Text("«Что обсуждали в Telegram в группе Проект с 12 по 15 декабря?»")
+                    Text("Время местное. Последний день включён целиком. «До 11:30» исключает эту минуту, «по 11:30» включает её.")
+                        .foregroundStyle(KonturTheme.muted)
+                    Text("Поиск").font(.headline)
+                    Text("«Найди в Telegram сообщения про релиз за вчера»")
+                    Text("Telegram ищет по фразе в разрешённых чатах. Чтобы сузить поиск, укажите название чата.")
+                        .foregroundStyle(KonturTheme.muted)
+                    Text("Ответ").font(.headline)
+                    Text("«Ответь на последнее сообщение в Telegram в Избранном текстом „Спасибо!“»")
+                    Text("Можно указать ID сообщения из результатов поиска. Для цитаты начните строку с >.")
+                        .foregroundStyle(KonturTheme.muted)
+                    Text(verbatim: "**жирный**  *курсив*  __подчёркнутый__\n~~зачёркнутый~~  ||спойлер||  `код`\n[название](https://example.com)")
+                }
                 .font(.subheadline)
-                .foregroundStyle(KonturTheme.muted)
-                .multilineTextAlignment(.center)
                 .padding()
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .background(KonturTheme.raised, in: RoundedRectangle(cornerRadius: 18))
+            }
             Button { dismiss() } label: {
                 Text("Закрыть").modifier(TelegramButtonLabel())
             }
         }
         .padding(18)
         .foregroundStyle(KonturTheme.text)
-        .presentationDetents([.medium, .large])
+        .presentationDetents([.large])
         .presentationDragIndicator(.visible)
         .presentationBackground(KonturTheme.surface)
     }
@@ -69,6 +84,31 @@ private struct TelegramPage: ViewModifier {
     }
 }
 
+private extension TelegramFormattedText {
+    var preview: AttributedString {
+        var result = AttributedString(text)
+        for entity in entities {
+            let range = NSRange(location: entity.integer("offset"), length: entity.integer("length"))
+            guard let bounds = Range(range, in: result) else { continue }
+            switch entity.object("type").type {
+            case "textEntityTypeBold": result[bounds][AttributeScopes.FoundationAttributes.InlinePresentationIntentAttribute.self] = .stronglyEmphasized
+            case "textEntityTypeItalic":
+                let key = AttributeScopes.FoundationAttributes.InlinePresentationIntentAttribute.self
+                result[bounds][key] = (result[bounds][key] ?? []).union(.emphasized)
+            case "textEntityTypeStrikethrough": result[bounds][AttributeScopes.SwiftUIAttributes.StrikethroughStyleAttribute.self] = .single
+            case "textEntityTypeUnderline": result[bounds][AttributeScopes.SwiftUIAttributes.UnderlineStyleAttribute.self] = .single
+            case "textEntityTypeCode", "textEntityTypePre", "textEntityTypePreCode":
+                result[bounds][AttributeScopes.SwiftUIAttributes.FontAttribute.self] = .body.monospaced()
+            case "textEntityTypeBlockQuote": result[bounds][AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self] = KonturTheme.muted
+            case "textEntityTypeSpoiler": result[bounds][AttributeScopes.SwiftUIAttributes.BackgroundColorAttribute.self] = KonturTheme.surface
+            case "textEntityTypeTextUrl": result[bounds][AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self] = KonturTheme.accent
+            default: break
+            }
+        }
+        return result
+    }
+}
+
 struct TelegramSendView: View {
     let draft: TelegramDraft
 
@@ -83,6 +123,13 @@ struct TelegramSendView: View {
                     Text("\(draft.chat.kind.label) · ID \(draft.chat.id)")
                         .font(.subheadline)
                         .foregroundStyle(KonturTheme.muted)
+                    if let original = draft.replyTo {
+                        Text(verbatim: original.replyLabel)
+                            .font(.subheadline)
+                            .foregroundStyle(KonturTheme.muted)
+                            .padding(.leading, 10)
+                            .overlay(alignment: .leading) { Rectangle().fill(KonturTheme.accent).frame(width: 3) }
+                    }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(16)
@@ -90,13 +137,19 @@ struct TelegramSendView: View {
                 ForEach(draft.parts.indices, id: \.self) { index in
                     Text(draft.parts.count == 1 ? "Сообщение" : "Часть \(index + 1) из \(draft.parts.count)")
                         .font(.headline)
-                    Text(verbatim: draft.parts[index])
+                    let part = draft.parts[index]
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(part.preview)
+                        ForEach(part.links.indices, id: \.self) { index in
+                            Text(verbatim: part.links[index]).font(.caption).foregroundStyle(KonturTheme.muted)
+                        }
+                    }
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(16)
                         .background(KonturTheme.raised, in: RoundedRectangle(cornerRadius: 16))
                 }
             }
-            .modifier(TelegramPage(title: "Отправить в чат?"))
+            .modifier(TelegramPage(title: draft.replyTo == nil ? "Отправить в чат?" : "Ответить на сообщение?"))
             .safeAreaInset(edge: .bottom) {
                 VStack {
                     Button {
